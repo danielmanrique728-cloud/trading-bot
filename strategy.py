@@ -73,7 +73,11 @@ def compute_rsi(close: pd.Series, period: int = 14) -> pd.Series:
     avg_gain = gain.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1.0 / period, min_periods=period, adjust=False).mean()
     rs = avg_gain / avg_loss.replace(0.0, np.nan)
-    return 100.0 - (100.0 / (1.0 + rs))
+    rsi = 100.0 - (100.0 / (1.0 + rs))
+    # Cuando avg_loss == 0 y avg_gain > 0 (subida pura sin retrocesos), RSI = 100.0
+    rsi = rsi.where(~((avg_loss == 0.0) & (avg_gain > 0.0)), 100.0)
+    rsi = rsi.where(~((avg_loss == 0.0) & (avg_gain == 0.0)), 50.0)
+    return rsi
 
 
 def compute_atr(df: pd.DataFrame, period: int = 14) -> pd.Series:

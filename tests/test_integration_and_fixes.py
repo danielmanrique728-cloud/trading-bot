@@ -26,7 +26,10 @@ from bot_runner import TradingBotRunner
 from daily_reporter import generate_daily_report
 from engine_strategy import LiveSignal
 from excel_tracker import build_excel_tracker
+from market_scanner import GlobalMarketScanner, score_universe_symbol
 import mt5_bridge
+import numpy as np
+import pandas as pd
 from paper_broker import PaperBroker
 
 
@@ -154,6 +157,63 @@ class TestAuditFixesAndIntegration(unittest.TestCase):
         bridge = mt5_bridge.MT5Bridge()
         with patch.object(mt5_bridge, "mt5", None):
             self.assertIsNone(bridge.fetch_candles("BTCUSD", "M15", 100))
+
+    def test_radar1_spread_gatekeeper_and_promotion(self):
+        # Construir serie alcista realista con retrocesos sanos (RSI ~55-65) + volumen creciente
+        n = 90
+        t = np.arange(n, dtype=float)
+        times = pd.date_range("2026-12-29 08:00", periods=n, freq="15min")
+        close = 100.0 + 0.06 * t + 0.6 * np.sin(t / 3.0)
+        # Asegurar última vela cerrada rebotando al alza en zona media (sin sobrecompra)
+        close[-4] = close[-5] - 0.35
+        close[-3] = close[-4] - 0.25
+        close[-2] = close[-3] + 0.45
+        open_p = np.roll(close, 1)
+        open_p[0] = close[0]
+        high = np.maximum(open_p, close) + 0.20
+        low = np.minimum(open_p, close) - 0.20
+        vol = np.full(n, 100.0)
+        vol[-2] = 220.0  # pico de volumen reciente
+        df_bull = pd.DataFrame({"time": times, "open": open_p, "high": high, "low": low, "close": close, "tick_volume": vol})
+
+        # 1) Trampa de spread alto (como ADAUSD $6.00 / 0.48%) debe ser vetada
+        bad_spec = {"ask": 0.1231, "bid": 0.1225, "digits": 4, "tick_size": 0.0001, "tick_value": 1.0, "volume_min": 0.01}
+        cand_bad, reason_bad = score_universe_symbol("ADAUSD", "crypto", df_bull, bad_spec)
+        self.assertIsNone(cand_bad)
+        self.assertIn("spread", reason_bad)
+
+        # 2) Cohete vertical agotado (Anti-FOMO) debe ser descartado
+        rocket_close = np.linspace(100.0, 125.0, n)
+        df_rocket = pd.DataFrame({
+            "time": times, "open": np.roll(rocket_close, 1), "high": rocket_close + 0.1,
+            "low": rocket_close - 0.1, "close": rocket_close, "tick_volume": vol,
+        })
+        df_rocket.loc[0, "open"] = 100.0
+        good_spec = {"ask": float(close[-2]) + 0.05, "bid": float(close[-2]), "digits": 2, "tick_size": 0.01, "tick_value": 1.0, "volume_min": 0.01}
+        cand_fomo, reason_fomo = score_universe_symbol("TSLA", "stock", df_rocket, good_spec)
+        self.assertIsNone(cand_fomo)
+        self.assertEqual(reason_fomo, "sobreextendido_fomo")
+
+        # 3) Acción líquida con spread bajo ($0.05) y tendencia alcista sana debe calificar
+        cand_ok, reason_ok = score_universe_symbol("NVDA", "stock", df_bull, good_spec)
+        self.assertIsNotNone(cand_ok, f"Debió calificar: {reason_ok}")
+        self.assertGreaterEqual(cand_ok.activity_score, 55.0)
+
+        # 4) Escáner general promueve NVDA automáticamente fuera de la watchlist fija
+        fake_broker = MagicMock()
+        fake_broker.get_available_symbols.return_value = [
+            {"name": "ADAUSD", "sector": "crypto", "path": "Crypto\\ADAUSD"},
+            {"name": "NVDA", "sector": "stock", "path": "Stocks\\US\\NVDA"},
+        ]
+        fake_broker.get_symbol_spec.side_effect = lambda s: bad_spec if s == "ADAUSD" else good_spec
+        fake_broker.fetch_candles.return_value = df_bull
+
+        scanner = GlobalMarketScanner()
+        res = scanner.sweep_universe(fake_broker, base_watchlist=["BTCUSD"], timeframe="M15", max_promoted=4)
+        self.assertEqual(res["total_universe"], 2)
+        self.assertEqual(res["rejected_spread"], 1)
+        self.assertIn("NVDA", res["promoted_symbols"])
+        self.assertNotIn("ADAUSD", res["promoted_symbols"])
 
 
 if __name__ == "__main__":

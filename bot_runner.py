@@ -30,6 +30,7 @@ from engine_strategy import (
     prepare_mtf_features,
 )
 from market_intel import MarketIntelligenceEngine
+from market_scanner import GlobalMarketScanner
 from mt5_bridge import BOT_MAGIC, MT5Bridge
 from news_engine import NewsEngine
 from notifier import TelegramNotifier
@@ -69,6 +70,10 @@ DEFAULT_CONFIG = {
     "use_regime_filter": True,
     "use_news_shield": True,
     "use_market_intel": True,
+    "auto_discover_symbols": True,
+    "scanner_interval_min": 3,
+    "scanner_max_promoted": 6,
+    "scanner_max_spread_pct": 0.14,
     "use_ai_filter": False,
     "ai_fail_mode": "copilot",  # "copilot" | "reject" | "allow"
     "gemini_model": DEFAULT_GEMINI_MODEL,
@@ -101,6 +106,8 @@ class TradingBotRunner:
         self.reports_dir = Path(reports_dir) if reports_dir else REPORTS_DIR
         self.news = NewsEngine(blackout_minutes=30)
         self.intel = MarketIntelligenceEngine()
+        self.scanner = GlobalMarketScanner()
+        self._last_sweep_dt: Optional[datetime] = None
         self.store = StateStore(db_path or STATE_DB_FILE)
         self.notifier = TelegramNotifier()
         self.running: bool = False
@@ -222,6 +229,12 @@ class TradingBotRunner:
                 v = max(0.0, min(float(v), 240.0))
             if k == "paper_initial_balance":
                 v = max(25.0, min(float(v), 100000.0))
+            if k == "scanner_max_promoted":
+                v = max(1, min(int(v), 12))
+            if k == "scanner_interval_min":
+                v = max(1, min(int(v), 30))
+            if k == "scanner_max_spread_pct":
+                v = max(0.05, min(float(v), 0.50))
             self.config[k] = v
         self.save_config()
         sim_lbl = "SIMULACIÓN" if self.config.get("simulation_mode") else "MT5"
@@ -496,8 +509,47 @@ class TradingBotRunner:
             return False, f"Límite de correlación: ya tienes {sec_count} operación abierta en el sector '{sector}'."
         return True, ""
 
+    def effective_watchlist(self) -> list[str]:
+        base = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        if not self.config.get("auto_discover_symbols", True):
+            return base
+        seen = set(base)
+        merged = list(base)
+        for sym in self.scanner.promoted_symbols:
+            if sym not in seen:
+                merged.append(sym)
+                seen.add(sym)
+        return merged
+
+    async def sweep_universe_now(self, force: bool = True) -> dict:
+        now_utc = datetime.now(timezone.utc)
+        interval_min = int(self.config.get("scanner_interval_min", 3))
+        if not force and self._last_sweep_dt and (now_utc - self._last_sweep_dt) < timedelta(minutes=interval_min):
+            return self.scanner.get_summary()
+
+        profile_key = str(self.config.get("strategy_profile", "squeeze_brk20"))
+        ltf_tf = STRATEGY_PROFILES.get(profile_key, STRATEGY_PROFILES["squeeze_brk20"])["ltf"]
+        base_wl = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        summary = await asyncio.to_thread(
+            self.scanner.sweep_universe,
+            self.active_broker,
+            base_wl,
+            ltf_tf,
+            int(self.config.get("scanner_max_promoted", 6)),
+            float(self.config.get("scanner_max_spread_pct", 0.14)),
+        )
+        self._last_sweep_dt = now_utc
+        promoted = summary.get("promoted_symbols", [])
+        self.log_event(
+            "info",
+            f"Radar 1 barrió {summary['total_universe']} activos del bróker: "
+            f"{len(promoted)} promovidos a análisis profundo ({', '.join(promoted) if promoted else 'ninguno extra'}), "
+            f"{summary['rejected_spread']} vetados por spread alto.",
+        )
+        return summary
+
     async def refresh_news_now(self, force: bool = True) -> dict:
-        watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        watchlist = self.effective_watchlist()
         await self.news.refresh_watchlist_news(watchlist, force=force)
         summary = self.news.get_dashboard_summary(watchlist)
         self.log_event(
@@ -507,7 +559,7 @@ class TradingBotRunner:
         return summary
 
     async def refresh_intel_now(self, force: bool = True) -> dict:
-        watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        watchlist = self.effective_watchlist()
         summary = await self.intel.refresh(watchlist, force=force)
         c = summary["counts"]
         self.log_event(
@@ -538,7 +590,15 @@ class TradingBotRunner:
             except Exception:
                 pass
 
-        watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        # Radar 1 (Escáner General): detecta activos en movimiento y los promueve al Radar 2
+        if self.config.get("auto_discover_symbols", True):
+            try:
+                await self.sweep_universe_now(force=False)
+            except Exception as exc:
+                self.log_event("warn", f"Radar 1 no pudo completar barrido general: {exc}")
+
+        watchlist = self.effective_watchlist()
+        promoted_set = set(self.scanner.promoted_symbols)
         if self.config.get("use_news_shield", True):
             await self.news.refresh_watchlist_news(watchlist, force=False)
         if self.config.get("use_market_intel", True):
@@ -609,6 +669,7 @@ class TradingBotRunner:
             radar_item["news_alert"] = bool(ns and (ns.get("alert_negative") or ns.get("alert_positive")))
             radar_item["intel_verified"] = intel_sym["verified_count"]
             radar_item["intel_rumors"] = intel_sym["rumor_count"]
+            radar_item["auto_discovered"] = sym in promoted_set
 
             if any(p["symbol"] == sym for p in open_positions):
                 radar_item["status"] = "Operación abierta"
@@ -786,7 +847,7 @@ class TradingBotRunner:
         acc = await asyncio.to_thread(broker.get_account_status)
         open_pos = await asyncio.to_thread(broker.get_open_positions) if acc.get("connected") else []
         history = await asyncio.to_thread(broker.get_recent_history, 14) if acc.get("connected") else []
-        watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        watchlist = self.effective_watchlist()
         return {
             "account": acc,
             "bot": {
@@ -801,6 +862,7 @@ class TradingBotRunner:
             "profiles": STRATEGY_PROFILES,
             "pending_signals": [s.to_dict() for s in self.pending_signals.values()],
             "open_positions": open_pos,
+            "scanner": self.scanner.get_summary(),
             "radar": self.radar,
             "news": self.news.get_dashboard_summary(watchlist),
             "intel": self.intel.get_summary(watchlist),

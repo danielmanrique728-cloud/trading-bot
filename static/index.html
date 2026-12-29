@@ -311,12 +311,41 @@
     </div>
   </div>
 
+  <!-- RADAR 1: GLOBAL MARKET SCREENER -->
+  <div class="section">
+    <div class="section-header">
+      <h2>
+        Radar 1 — Escáner General del Bróker (Auto-Descubrimiento)
+        <span id="scan1-universe" class="badge blue" style="margin-left:8px;">0 activos revisados</span>
+        <span id="scan1-promoted" class="badge green" style="margin-left:6px;">0 promovidos a Radar 2</span>
+        <span id="scan1-vetoed" class="badge amber" style="margin-left:6px;">0 vetados por spread caro</span>
+      </h2>
+      <div style="display:flex; align-items:center; gap:10px;">
+        <span class="hint" id="scan1-time">Último barrido general: —</span>
+        <button id="btn-sweep" class="btn btn-sm" onclick="sweepUniverseNow()">Barrer Todo el Mercado</button>
+      </div>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Activo</th><th>Sector</th><th>Actividad (/100)</th><th>Tendencia</th>
+            <th>Volumen (RVOL)</th><th>Spread</th><th>Motivo Detectado</th><th>Estado</th>
+          </tr>
+        </thead>
+        <tbody id="scanner-body">
+          <tr><td colspan="8" class="empty">El Escáner General barre todas las acciones, criptos, índices, oro y divisas cada 3 min y promueve los mejores al análisis profundo.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
   <!-- RADAR + SETTINGS -->
   <div class="two-col">
     <!-- RADAR -->
     <div class="section">
       <div class="section-header">
-        <h2>Radar de Mercado en Vivo</h2>
+        <h2>Radar 2 — Analizador Específico (Gráficos + Régimen + Noticias)</h2>
         <span class="hint" id="radar-tf-hint">Actualizado directo desde RoboForex-Pro</span>
       </div>
       <div class="table-wrap">
@@ -386,6 +415,13 @@
             <select id="cfg-trailing">
               <option value="true">Activado (Persigue ganancias)</option>
               <option value="false">Desactivado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Radar 1: Auto-Descubrimiento de Activos</label>
+            <select id="cfg-autodiscover">
+              <option value="true">Activado (Barre todo el bróker y agrega oportunidades)</option>
+              <option value="false">Desactivado (Solo activos fijos elegidos)</option>
             </select>
           </div>
           <div class="field">
@@ -770,7 +806,39 @@ function renderState(st) {
     `).join('');
   }
 
-  // Radar
+  // Radar 1 (Escáner General)
+  const sc = st.scanner || {};
+  document.getElementById('scan1-universe').textContent = `${sc.total_universe || 0} activos revisados`;
+  document.getElementById('scan1-promoted').textContent = `${(sc.promoted_symbols || []).length} promovidos a Radar 2`;
+  document.getElementById('scan1-vetoed').textContent = `${sc.rejected_spread || 0} vetados por spread caro`;
+  document.getElementById('scan1-time').textContent = `Último barrido general: ${sc.last_sweep_at || '—'}`;
+  const scBody = document.getElementById('scanner-body');
+  const topCands = sc.top_candidates || [];
+  if (!topCands.length) {
+    scBody.innerHTML = `<tr><td colspan="8" class="empty">Sin activos destacados aún. Haz clic en "Barrer Todo el Mercado" para escanear los 60+ activos ahora.</td></tr>`;
+  } else {
+    scBody.innerHTML = topCands.slice(0, 10).map(c => {
+      const trCls = c.trend_dir === 'Alcista' ? 'green' : c.trend_dir === 'Bajista' ? 'red' : 'amber';
+      const secLbl = c.sector === 'crypto' ? 'Cripto' : c.sector === 'index' ? 'Índice' : c.sector === 'stock' ? 'Acción' : c.sector === 'forex' ? 'Forex' : c.sector === 'metal' ? 'Oro' : c.sector;
+      const stBadge = c.promoted
+        ? `<span class="badge green">🔥 En Radar 2 (Auto)</span>`
+        : `<span class="badge blue">📌 Observado</span>`;
+      return `
+        <tr>
+          <td><b>${c.symbol}</b></td>
+          <td>${secLbl}</td>
+          <td><b>${c.activity_score}/100</b></td>
+          <td><span class="badge ${trCls}">${c.trend_dir}</span></td>
+          <td>${c.rvol}x</td>
+          <td>${c.spread_pct}% ($${c.spread_cost_min_usd})</td>
+          <td style="font-size:0.79rem;color:var(--muted)">${c.trigger_reason}</td>
+          <td>${stBadge}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  // Radar 2
   const radarBody = document.getElementById('radar-body');
   const radar = st.radar || [];
   if (radar.length && radar[0].tf_pair) {
@@ -787,9 +855,10 @@ function renderState(st) {
       const regLabel = r.regime_label || '—';
       const regClass = (r.regime || '').includes('TRENDING') ? 'green' : r.regime === 'HIGH_VOLATILITY' ? 'red' : r.regime === 'COMPRESSION' ? 'blue' : 'amber';
       const secLabel = r.sector === 'crypto' ? 'Cripto' : r.sector === 'index' ? 'Índice' : r.sector === 'stock' ? 'Acción' : r.sector === 'forex' ? 'Forex' : r.sector === 'metal' ? 'Oro' : r.sector;
+      const autoTag = r.auto_discovered ? ` <span class="badge green" style="padding:1px 5px;font-size:0.65rem;">AUTO</span>` : '';
       return `
         <tr>
-          <td><b>${r.symbol}</b></td>
+          <td><b>${r.symbol}</b>${autoTag}</td>
           <td>${secLabel}</td>
           <td>${r.price ?? '—'}</td>
           <td><span class="badge ${trClass}">${r.trend_h4 || '—'}</span></td>
@@ -922,6 +991,7 @@ function renderState(st) {
     document.getElementById('cfg-intel').value = String(cfg.use_market_intel !== false);
     document.getElementById('cfg-breakeven').value = String(cfg.enable_breakeven !== false);
     document.getElementById('cfg-trailing').value = String(cfg.enable_trailing !== false);
+    document.getElementById('cfg-autodiscover').value = String(cfg.auto_discover_symbols !== false);
     document.getElementById('cfg-regime').value = String(cfg.use_regime_filter !== false);
     document.getElementById('cfg-ks-close').value = String(cfg.kill_switch_close_positions !== false);
     document.getElementById('cfg-ai').value = String(Boolean(cfg.use_ai_filter));
@@ -954,6 +1024,19 @@ async function setMode(mode) {
   refresh();
 }
 
+async function sweepUniverseNow() {
+  const btn = document.getElementById('btn-sweep');
+  btn.disabled = true; btn.textContent = 'Barriendo mercado...';
+  try {
+    const res = await api('/api/scanner/sweep', 'POST');
+    const sc = res.scanner || {};
+    showToast(`Radar 1: ${sc.total_universe || 0} activos revisados, ${(sc.promoted_symbols || []).length} promovidos a Radar 2.`);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Barrer Todo el Mercado';
+    refresh();
+  }
+}
+
 async function scanNow() {
   const btn = document.getElementById('btn-scan');
   btn.disabled = true; btn.textContent = 'Escaneando...';
@@ -975,6 +1058,7 @@ async function saveConfig() {
     use_market_intel: document.getElementById('cfg-intel').value === 'true',
     enable_breakeven: document.getElementById('cfg-breakeven').value === 'true',
     enable_trailing: document.getElementById('cfg-trailing').value === 'true',
+    auto_discover_symbols: document.getElementById('cfg-autodiscover').value === 'true',
     use_regime_filter: document.getElementById('cfg-regime').value === 'true',
     kill_switch_close_positions: document.getElementById('cfg-ks-close').value === 'true',
     use_ai_filter: document.getElementById('cfg-ai').value === 'true',

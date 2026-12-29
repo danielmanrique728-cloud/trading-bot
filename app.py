@@ -78,6 +78,9 @@ class ConfigPayload(BaseModel):
     use_regime_filter: bool | None = None
     use_news_shield: bool | None = None
     use_market_intel: bool | None = None
+    auto_discover_symbols: bool | None = None
+    scanner_max_promoted: int | None = None
+    scanner_interval_min: int | None = None
     use_ai_filter: bool | None = None
     ai_fail_mode: str | None = None
     gemini_model: str | None = None
@@ -141,6 +144,13 @@ async def set_mode(payload: ModePayload):
 @app.post("/api/bot/scan-now")
 async def scan_now():
     return await runner.scan_once()
+
+
+@app.post("/api/scanner/sweep")
+async def sweep_scanner():
+    summary = await runner.sweep_universe_now(force=True)
+    await runner.scan_once()
+    return {"ok": True, "scanner": summary}
 
 
 @app.post("/api/news/refresh")
