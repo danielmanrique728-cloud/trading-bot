@@ -7,6 +7,7 @@ Motor Gratuito de Noticias en Vivo y Escudo de Calendario Económico ($0, sin AP
 """
 from __future__ import annotations
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import re
@@ -26,8 +27,15 @@ SYMBOL_NEWS_MAP = {
     ".US500Cash": {"yahoo": "^GSPC", "query": "S&P 500 stock market"},
     ".US30Cash": {"yahoo": "^DJI", "query": "Dow Jones stock market"},
     "XAUUSD": {"yahoo": "GC=F", "query": "Gold price XAUUSD market"},
+    "XAGUSD": {"yahoo": "SI=F", "query": "Silver price XAGUSD market"},
     "EURUSD": {"yahoo": "EURUSD=X", "query": "EUR USD forex Federal Reserve ECB"},
+    "USDJPY": {"yahoo": "USDJPY=X", "query": "USD JPY forex Bank of Japan Federal Reserve"},
+    "GBPUSD": {"yahoo": "GBPUSD=X", "query": "GBP USD forex Bank of England Federal Reserve"},
 }
+
+TRACKED_MACRO_CURRENCIES = {"USD", "EUR", "JPY", "GBP"}
+
+NEGATION_PREFIXES = ("not ", "no ", "denies ", "denying ", "avoids ", "dismisses ", "without ")
 
 SEVERE_NEGATIVE_KEYWORDS = (
     "bankruptcy", "fraud", "sec probe", "sec charges", "sec lawsuit", "indicted",
@@ -49,21 +57,41 @@ MILD_NEGATIVE_KEYWORDS = (
 )
 
 
-def _score_headline(title: str) -> tuple[float, list[str]]:
+def _has_keyword(text: str, kw: str) -> bool:
+    """Coincidencia por límite de palabra con protección básica contra negaciones."""
+    m = re.search(rf"\b{re.escape(kw)}\b", text)
+    if not m:
+        return False
+    prefix = text[max(0, m.start() - 14):m.start()]
+    return not any(prefix.endswith(neg) for neg in NEGATION_PREFIXES)
+
+
+def _score_headline(title: str) -> tuple[float, list[str], list[str]]:
     t = title.lower()
     score = 0.0
-    hits = []
+    neg_hits = []
+    pos_hits = []
     for kw in SEVERE_NEGATIVE_KEYWORDS:
-        if kw in t:
+        if _has_keyword(t, kw):
             score -= 2.5
-            hits.append(kw)
+            neg_hits.append(kw)
     for kw in MILD_NEGATIVE_KEYWORDS:
-        if kw in t:
+        if _has_keyword(t, kw):
             score -= 0.8
     for kw in POSITIVE_KEYWORDS:
-        if kw in t:
-            score += 1.2
-    return score, hits
+        if _has_keyword(t, kw):
+            score += 1.4
+            pos_hits.append(kw)
+    return score, neg_hits, pos_hits
+
+
+def _currencies_for_symbol(symbol: str) -> set[str]:
+    s = symbol.upper()
+    currencies = {"USD"}
+    for cur in ("EUR", "JPY", "GBP"):
+        if cur in s:
+            currencies.add(cur)
+    return currencies
 
 
 class NewsEngine:
@@ -95,7 +123,7 @@ class NewsEngine:
                 for ev in raw:
                     impact = str(ev.get("impact", "")).strip()
                     country = str(ev.get("country", "")).strip().upper()
-                    if impact.lower() != "high" or country != "USD":
+                    if impact.lower() != "high" or country not in TRACKED_MACRO_CURRENCIES:
                         continue
                     date_str = str(ev.get("date", "")).strip()
                     try:
@@ -121,13 +149,16 @@ class NewsEngine:
 
         return self._calendar_cache
 
-    def get_macro_shield_status(self) -> dict:
+    def get_macro_shield_status(self, currencies: set[str] | None = None) -> dict:
         now = datetime.now(timezone.utc)
         window = timedelta(minutes=self.blackout_minutes)
         blocking = None
         upcoming = []
+        allowed_cur = currencies or TRACKED_MACRO_CURRENCIES
 
         for ev in self._calendar_cache:
+            if ev.get("country", "USD") not in allowed_cur:
+                continue
             try:
                 ev_dt = datetime.fromisoformat(ev["time_utc"])
             except Exception:
@@ -141,12 +172,18 @@ class NewsEngine:
             if ev_dt >= now - timedelta(minutes=30):
                 upcoming.append(ev_view)
 
+        calendar_stale = (
+            self._calendar_fetched_at is None
+            or (now - self._calendar_fetched_at) > timedelta(hours=6)
+        )
+
         return {
             "active": blocking is not None,
             "blocking_event": blocking,
             "upcoming_high_impact": upcoming[:8],
             "blackout_minutes": self.blackout_minutes,
             "last_updated": self._calendar_fetched_at.astimezone().strftime("%H:%M:%S") if self._calendar_fetched_at else None,
+            "calendar_stale": calendar_stale,
             "error": self._calendar_error,
         }
 
@@ -180,7 +217,7 @@ class NewsEngine:
                     age_hours = max((datetime.now(timezone.utc) - dt_utc).total_seconds() / 3600.0, 0.0)
                 except Exception:
                     pass
-            sc, hits = _score_headline(title)
+            sc, neg_hits, pos_hits = _score_headline(title)
             items.append({
                 "title": title,
                 "link": link,
@@ -188,7 +225,8 @@ class NewsEngine:
                 "age_hours": round(age_hours, 1),
                 "source": source or "Finanzas RSS",
                 "score": round(sc, 2),
-                "risk_keywords": hits,
+                "risk_keywords": neg_hits,
+                "positive_keywords": pos_hits,
             })
         return items
 
@@ -222,22 +260,26 @@ class NewsEngine:
         recent = [it for it in items if it["age_hours"] <= 36.0] or items[:5]
         total_score = round(sum(it["score"] for it in recent[:6]), 2)
         severe_hits = [kw for it in recent[:6] for kw in it.get("risk_keywords", [])]
+        pos_hits = [kw for it in recent[:6] for kw in it.get("positive_keywords", [])]
 
+        alert_negative = False
+        alert_positive = False
         if total_score <= -3.0 or len(severe_hits) >= 2:
             sentiment = "Alerta Negativa"
             alert_negative = True
             reason = f"Titulares recientes con alerta negativa fuerte ({', '.join(sorted(set(severe_hits))[:3]) or 'caída brusca'})."
+        elif total_score >= 3.0 or len(pos_hits) >= 3:
+            sentiment = "Catalizador Positivo"
+            alert_positive = True
+            reason = f"Titulares con fuerte catalizador alcista ({', '.join(sorted(set(pos_hits))[:3])})."
         elif total_score >= 1.5:
             sentiment = "Positivo"
-            alert_negative = False
             reason = "Titulares recientes mayormente favorables."
         elif total_score < -1.0:
             sentiment = "Cautela"
-            alert_negative = False
             reason = "Tono mixto/ligeramente negativo en noticias recientes."
         else:
             sentiment = "Neutral"
-            alert_negative = False
             reason = "Sin alertas graves en titulares recientes."
 
         data = {
@@ -246,6 +288,7 @@ class NewsEngine:
             "sentiment": sentiment,
             "score": total_score,
             "alert_negative": alert_negative,
+            "alert_positive": alert_positive,
             "reason": reason,
             "headlines": items[:5],
             "updated_at": now.astimezone().strftime("%H:%M:%S"),
@@ -255,27 +298,32 @@ class NewsEngine:
 
     async def refresh_watchlist_news(self, symbols: list[str], force: bool = False) -> dict:
         await self.refresh_calendar(force=force)
-        # Limitar concurrencia para ser amables con los RSS gratuitos
-        results = {}
-        for sym in symbols:
-            results[sym] = await self.get_symbol_news(sym, force=force)
-        return results
+        sem = asyncio.Semaphore(4)
+
+        async def _fetch_one(sym: str) -> tuple[str, dict]:
+            async with sem:
+                return sym, await self.get_symbol_news(sym, force=force)
+
+        pairs = await asyncio.gather(*(_fetch_one(s) for s in symbols), return_exceptions=False)
+        return dict(pairs)
 
     def check_news_guard_for_signal(self, symbol: str, direction: str) -> tuple[bool, str]:
         """
         Verifica si las noticias bloquean la operación propuesta.
         Retorna (allowed: bool, note_es: str).
         """
-        macro = self.get_macro_shield_status()
+        macro = self.get_macro_shield_status(currencies=_currencies_for_symbol(symbol))
         if macro["active"]:
             ev = macro["blocking_event"]
-            return False, f"Escudo Macro activo: noticia de alto impacto USD ({ev['title']}) muy cerca."
+            return False, f"Escudo Macro activo: noticia de alto impacto {ev['country']} ({ev['title']}) muy cerca."
 
         cached = self._news_cache.get(symbol)
         if cached:
             d = cached["data"]
             if direction == "BUY" and d.get("alert_negative"):
                 return False, f"Escudo de Noticias bloqueó compra en {symbol}: {d['reason']}"
+            if direction == "SELL" and d.get("alert_positive"):
+                return False, f"Escudo de Noticias bloqueó venta en {symbol}: {d['reason']}"
             return True, f"Noticias {symbol}: {d['sentiment']} ({d['reason']})"
         return True, "Sin alertas negativas de noticias."
 

@@ -7,14 +7,28 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import threading
+import time
 from typing import Optional
 
-import MetaTrader5 as mt5
+try:
+    import MetaTrader5 as mt5
+    MT5_AVAILABLE = True
+except ImportError:
+    mt5 = None
+    MT5_AVAILABLE = False
 import pandas as pd
 
 from engine_strategy import LiveSignal, get_sector
 
 BOT_MAGIC = 20261228
+
+TRANSIENT_RETCODES = {
+    getattr(mt5, "TRADE_RETCODE_REQUOTE", 10004),
+    getattr(mt5, "TRADE_RETCODE_TIMEOUT", 10012),
+    getattr(mt5, "TRADE_RETCODE_PRICE_CHANGED", 10020),
+    getattr(mt5, "TRADE_RETCODE_PRICE_OFF", 10021),
+    getattr(mt5, "TRADE_RETCODE_CONNECTION", 10031),
+}
 
 
 class MT5Bridge:
@@ -24,6 +38,9 @@ class MT5Bridge:
 
     def ensure_connected(self) -> bool:
         with self._lock:
+            if mt5 is None:
+                self._connected = False
+                return False
             if self._connected:
                 info = mt5.terminal_info()
                 if info is not None and info.connected:
@@ -34,12 +51,14 @@ class MT5Bridge:
 
     def shutdown(self) -> None:
         with self._lock:
-            if self._connected:
+            if mt5 is not None and self._connected:
                 mt5.shutdown()
                 self._connected = False
 
     def get_account_status(self) -> dict:
         with self._lock:
+            if mt5 is None:
+                return {"connected": False, "error": "Paquete MetaTrader5 no instalado (usa modo Simulación)."}
             if not self.ensure_connected():
                 return {"connected": False, "error": str(mt5.last_error())}
             acc = mt5.account_info()
@@ -47,11 +66,12 @@ class MT5Bridge:
             if acc is None:
                 return {"connected": False, "error": "Sin cuenta activa en MT5"}
 
-            # Calcular P&L cerrado del día de hoy
+            # Calcular P&L cerrado del día de hoy (separando operaciones del bot vs cuenta total)
             now = datetime.now(timezone.utc)
             start_day = now.replace(hour=0, minute=0, second=0, microsecond=0)
             deals = mt5.history_deals_get(start_day, now + timedelta(days=1))
             today_closed_pnl = 0.0
+            today_bot_closed_pnl = 0.0
             today_trades = 0
             consec_losses = 0
             if deals:
@@ -62,11 +82,21 @@ class MT5Bridge:
                 for d in closing_deals:
                     pnl = float(d.profit + d.swap + d.commission)
                     today_closed_pnl += pnl
-                    today_trades += 1
-                    if pnl < 0:
-                        consec_losses += 1
-                    elif pnl > 0:
-                        consec_losses = 0
+                    if int(getattr(d, "magic", 0)) == BOT_MAGIC:
+                        today_bot_closed_pnl += pnl
+                        today_trades += 1
+                        if pnl < 0:
+                            consec_losses += 1
+                        elif pnl > 0:
+                            consec_losses = 0
+
+            # P&L flotante solo de posiciones abiertas por este bot
+            open_pos = mt5.positions_get() or []
+            bot_open_pnl = sum(
+                float(p.profit + p.swap)
+                for p in open_pos
+                if int(getattr(p, "magic", 0)) == BOT_MAGIC
+            )
 
             return {
                 "connected": True,
@@ -81,8 +111,10 @@ class MT5Bridge:
                 "leverage": acc.leverage,
                 "trade_allowed": bool(acc.trade_allowed and acc.trade_expert and (term.trade_allowed if term else False)),
                 "algo_button_on": bool(term.trade_allowed if term else False),
-                "today_closed_pnl": round(today_closed_pnl, 2),
-                "today_total_pnl": round(today_closed_pnl + float(acc.profit), 2),
+                "today_closed_pnl": round(today_bot_closed_pnl, 2),
+                "today_account_closed_pnl": round(today_closed_pnl, 2),
+                "today_total_pnl": round(today_bot_closed_pnl + bot_open_pnl, 2),
+                "today_account_total_pnl": round(today_closed_pnl + float(acc.profit), 2),
                 "today_closed_trades": today_trades,
                 "today_consec_losses": consec_losses,
             }
@@ -223,8 +255,49 @@ class MT5Bridge:
             return mt5.ORDER_FILLING_FOK
         return mt5.ORDER_FILLING_RETURN
 
-    def execute_signal(self, sig: LiveSignal) -> tuple[bool, Optional[int], str]:
-        """Envía la orden real al terminal MT5 con SL y TP obligatorios."""
+    def _calc_dynamic_deviation(self, info, tick) -> int:
+        """Calcula una desviación (slippage) razonable en puntos según el spread del símbolo."""
+        point = float(getattr(info, "point", 0.0) or 0.0)
+        if point <= 0 or tick is None:
+            return 25
+        spread_pts = max(int(round((float(tick.ask) - float(tick.bid)) / point)), 1)
+        return max(10, min(spread_pts * 3, 120))
+
+    def _enforce_stops_level(self, info, direction: str, ref_price: float, sl: float, tp: float) -> tuple[float, float]:
+        """Respeta trade_stops_level y trade_freeze_level del bróker para evitar INVALID_STOPS."""
+        point = float(getattr(info, "point", 0.0) or 0.0)
+        digits = int(getattr(info, "digits", 5))
+        stops_pts = int(getattr(info, "trade_stops_level", 0) or 0)
+        freeze_pts = int(getattr(info, "trade_freeze_level", 0) or 0)
+        min_dist = (max(stops_pts, freeze_pts) + 2) * point if point > 0 else 0.0
+
+        if min_dist > 0:
+            if direction == "BUY":
+                if sl > 0 and (ref_price - sl) < min_dist:
+                    sl = ref_price - min_dist
+                if tp > 0 and (tp - ref_price) < min_dist:
+                    tp = ref_price + min_dist
+            else:
+                if sl > 0 and (sl - ref_price) < min_dist:
+                    sl = ref_price + min_dist
+                if tp > 0 and (ref_price - tp) < min_dist:
+                    tp = ref_price - min_dist
+
+        return round(sl, digits), round(tp, digits)
+
+    def execute_signal(
+        self,
+        sig: LiveSignal,
+        max_slippage_sl_pct: float = 25.0,
+        max_retries: int = 3,
+    ) -> tuple[bool, Optional[int], str]:
+        """
+        Envía la orden real al terminal MT5 con:
+          - SL y TP obligatorios ajustados a stops_level del bróker
+          - Guardia de slippage respecto al precio de la señal
+          - Validación previa con mt5.order_check()
+          - Reintentos automáticos ante recotizaciones transitorias
+        """
         with self._lock:
             if not self.ensure_connected():
                 return False, None, "MetaTrader 5 no está conectado."
@@ -235,48 +308,141 @@ class MT5Bridge:
                 return False, None, "El botón 'Algo Trading' en MetaTrader 5 está desactivado."
 
             mt5.symbol_select(sig.symbol, True)
-            tick = mt5.symbol_info_tick(sig.symbol)
             info = mt5.symbol_info(sig.symbol)
-            if tick is None or info is None:
-                return False, None, f"Sin cotización activa para {sig.symbol}."
+            if info is None:
+                return False, None, f"Símbolo {sig.symbol} no disponible en MT5."
 
             order_type = mt5.ORDER_TYPE_BUY if sig.direction == "BUY" else mt5.ORDER_TYPE_SELL
-            live_price = float(tick.ask) if sig.direction == "BUY" else float(tick.bid)
-            if live_price <= 0:
-                return False, None, f"Mercado cerrado para {sig.symbol}."
-
-            # Recalcular SL/TP relativos al precio live exacto preservando las distancias seguras
             sl_dist = abs(sig.entry_price - sig.stop_loss)
             tp_dist = abs(sig.take_profit - sig.entry_price)
             digits = int(info.digits)
-            if sig.direction == "BUY":
-                sl = round(live_price - sl_dist, digits)
-                tp = round(live_price + tp_dist, digits)
-            else:
-                sl = round(live_price + sl_dist, digits)
-                tp = round(live_price - tp_dist, digits)
+            last_error_msg = "Error desconocido al enviar orden."
 
-            request = {
-                "action": mt5.TRADE_ACTION_DEAL,
-                "symbol": sig.symbol,
-                "volume": float(sig.lot_size),
-                "type": order_type,
-                "price": live_price,
-                "sl": sl,
-                "tp": tp,
-                "deviation": 30,
-                "magic": BOT_MAGIC,
-                "comment": f"AGY:{sig.setup_name[:18]}",
-                "type_time": mt5.ORDER_TIME_GTC,
-                "type_filling": self._pick_filling_mode(sig.symbol),
+            for attempt in range(1, max_retries + 1):
+                tick = mt5.symbol_info_tick(sig.symbol)
+                if tick is None:
+                    return False, None, f"Sin cotización activa para {sig.symbol}."
+
+                live_price = float(tick.ask) if sig.direction == "BUY" else float(tick.bid)
+                if live_price <= 0:
+                    return False, None, f"Mercado cerrado para {sig.symbol}."
+
+                # Guardia de slippage adverso respecto al precio esperado de la señal
+                adverse_drift = (
+                    (live_price - sig.entry_price)
+                    if sig.direction == "BUY"
+                    else (sig.entry_price - live_price)
+                )
+                if sl_dist > 0 and adverse_drift > 0:
+                    slip_pct = (adverse_drift / sl_dist) * 100.0
+                    if slip_pct > max_slippage_sl_pct:
+                        return (
+                            False,
+                            None,
+                            f"Orden cancelada por slippage excesivo ({slip_pct:.1f}% del SL; límite {max_slippage_sl_pct:.0f}%).",
+                        )
+
+                if sig.direction == "BUY":
+                    sl = round(live_price - sl_dist, digits)
+                    tp = round(live_price + tp_dist, digits)
+                else:
+                    sl = round(live_price + sl_dist, digits)
+                    tp = round(live_price - tp_dist, digits)
+
+                sl, tp = self._enforce_stops_level(info, sig.direction, live_price, sl, tp)
+
+                request = {
+                    "action": mt5.TRADE_ACTION_DEAL,
+                    "symbol": sig.symbol,
+                    "volume": float(sig.lot_size),
+                    "type": order_type,
+                    "price": live_price,
+                    "sl": sl,
+                    "tp": tp,
+                    "deviation": self._calc_dynamic_deviation(info, tick),
+                    "magic": BOT_MAGIC,
+                    "comment": f"AGY:{sig.setup_name[:18]}",
+                    "type_time": mt5.ORDER_TIME_GTC,
+                    "type_filling": self._pick_filling_mode(sig.symbol),
+                }
+
+                # Validación pre-vuelo (margen, stops, volumen)
+                if hasattr(mt5, "order_check"):
+                    check = mt5.order_check(request)
+                    if check is None:
+                        return False, None, f"Fallo en order_check: {mt5.last_error()}"
+                    if check.retcode not in (0, mt5.TRADE_RETCODE_DONE):
+                        return (
+                            False,
+                            None,
+                            f"Pre-chequeo MT5 rechazado (código {check.retcode}): {check.comment}",
+                        )
+
+                result = mt5.order_send(request)
+                if result is None:
+                    last_error_msg = f"Error MT5 order_send: {mt5.last_error()}"
+                elif result.retcode == mt5.TRADE_RETCODE_DONE:
+                    return True, int(result.order), f"Orden #{result.order} ejecutada en {live_price}"
+                elif result.retcode in TRANSIENT_RETCODES and attempt < max_retries:
+                    last_error_msg = f"Recotización intento {attempt} (código {result.retcode})"
+                    time.sleep(0.35 * attempt)
+                    continue
+                else:
+                    return False, None, f"Rechazada por MT5 (código {result.retcode}): {result.comment}"
+
+            return False, None, last_error_msg
+
+    def modify_position_sl_tp(self, ticket: int, new_sl: float, new_tp: Optional[float] = None) -> tuple[bool, str]:
+        """Modifica SL/TP de una posición abierta respetando stops_level del bróker."""
+        with self._lock:
+            if not self.ensure_connected():
+                return False, "MT5 desconectado."
+            positions = mt5.positions_get(ticket=ticket)
+            if not positions:
+                return False, f"Posición #{ticket} no encontrada."
+            p = positions[0]
+            info = mt5.symbol_info(p.symbol)
+            tick = mt5.symbol_info_tick(p.symbol)
+            if info is None or tick is None:
+                return False, f"Sin datos de {p.symbol} para modificar SL."
+
+            direction = "BUY" if p.type == mt5.POSITION_TYPE_BUY else "SELL"
+            ref_price = float(tick.bid) if direction == "BUY" else float(tick.ask)
+            tp_val = float(p.tp) if new_tp is None else float(new_tp)
+            sl_val, tp_val = self._enforce_stops_level(info, direction, ref_price, float(new_sl), tp_val)
+
+            # Evitar modificar si el nuevo SL está del lado equivocado del precio actual
+            if direction == "BUY" and sl_val >= ref_price:
+                return False, "SL calculado supera el precio Bid actual."
+            if direction == "SELL" and sl_val <= ref_price:
+                return False, "SL calculado está debajo del precio Ask actual."
+
+            req = {
+                "action": mt5.TRADE_ACTION_SLTP,
+                "symbol": p.symbol,
+                "position": int(p.ticket),
+                "sl": sl_val,
+                "tp": tp_val,
             }
+            res = mt5.order_send(req)
+            if res is None or res.retcode != mt5.TRADE_RETCODE_DONE:
+                code = res.retcode if res else mt5.last_error()
+                return False, f"No se pudo mover SL de #{ticket} (código {code})."
+            return True, f"SL de #{ticket} ({p.symbol}) actualizado a {sl_val}"
 
-            result = mt5.order_send(request)
-            if result is None:
-                return False, None, f"Error MT5 order_send: {mt5.last_error()}"
-            if result.retcode != mt5.TRADE_RETCODE_DONE:
-                return False, None, f"Rechazada por MT5 (código {result.retcode}): {result.comment}"
-            return True, int(result.order), f"Orden #{result.order} ejecutada en {live_price}"
+    def close_bot_positions(self) -> dict:
+        """Cierra únicamente las posiciones abiertas por este bot (magic == BOT_MAGIC)."""
+        with self._lock:
+            positions = [p for p in self.get_open_positions() if int(p.get("magic", 0)) == BOT_MAGIC]
+            closed = []
+            failed = []
+            for p in positions:
+                ok, msg = self.close_position(p["ticket"])
+                if ok:
+                    closed.append(p["ticket"])
+                else:
+                    failed.append({"ticket": p["ticket"], "error": msg})
+            return {"closed": closed, "failed": failed}
 
     def close_position(self, ticket: int) -> tuple[bool, str]:
         with self._lock:

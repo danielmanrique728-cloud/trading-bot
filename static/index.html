@@ -241,6 +241,43 @@
     </div>
   </div>
 
+  <!-- SIMULATION & DAILY WHAT-IF REAL MONEY REPORT -->
+  <div class="section">
+    <div class="section-header">
+      <h2>
+        Simulación Realista y Reporte "¿Qué hubiera pasado con dinero real?"
+        <span id="sim-badge" class="badge blue" style="margin-left:8px;">MT5</span>
+      </h2>
+      <div style="display:flex; gap:8px; flex-wrap:wrap;">
+        <button class="btn btn-sm" onclick="toggleSimulationMode()" id="btn-toggle-sim">Activar Simulación ($0 riesgo)</button>
+        <button class="btn btn-sm" onclick="resetPaperAccount(500)">Reiniciar Sim $500</button>
+        <button class="btn btn-sm btn-green" onclick="generateDailyReport()">Generar Reporte Hoy</button>
+      </div>
+    </div>
+    <div id="daily-report-box" class="kpi-grid" style="margin-bottom:0;">
+      <div class="kpi">
+        <div class="label">Si hubieras puesto $500 reales</div>
+        <div class="value" id="rep-500">$500.00</div>
+        <div class="sub" id="rep-500-diff">Sin reporte generado hoy</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Si hubieras puesto $50 reales</div>
+        <div class="value" id="rep-50">$50.00</div>
+        <div class="sub" id="rep-50-diff">Métricas acumuladas</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Calidad Estadística</div>
+        <div class="value" id="rep-pf" style="font-size:1.25rem;">PF — · WR —</div>
+        <div class="sub" id="rep-dd">Drawdown Máx: — · 0 ops</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Semáforo Dinero Real</div>
+        <div class="value" id="rep-light" style="font-size:1.15rem; margin-top:8px;">AMARILLO</div>
+        <div class="sub" id="rep-advice">Haz clic en "Generar Reporte Hoy"</div>
+      </div>
+    </div>
+  </div>
+
   <!-- COPILOT PENDING SIGNALS -->
   <div class="section" id="signals-section">
     <div class="section-header">
@@ -287,11 +324,11 @@
           <thead>
             <tr>
               <th>Activo</th><th>Sector</th><th>Precio</th><th>Tendencia</th>
-              <th>RSI</th><th>Noticias</th><th>Estado del Análisis</th>
+              <th>Régimen</th><th>RSI</th><th>Noticias</th><th>Estado del Análisis</th>
             </tr>
           </thead>
           <tbody id="radar-body">
-            <tr><td colspan="7" class="empty">Haz clic en "Escanear Ahora" o "Iniciar Bot" para cargar el análisis en vivo.</td></tr>
+            <tr><td colspan="8" class="empty">Haz clic en "Escanear Ahora" o "Iniciar Bot" para cargar el análisis en vivo.</td></tr>
           </tbody>
         </table>
       </div>
@@ -331,15 +368,66 @@
             </select>
           </div>
           <div class="field">
+            <label>Inteligencia Multi-Fuente + Anti-Estafas</label>
+            <select id="cfg-intel">
+              <option value="true">Activada (Medios + Foros verificados)</option>
+              <option value="false">Desactivada</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Gestión Activa: Breakeven (+1R)</label>
+            <select id="cfg-breakeven">
+              <option value="true">Activado (Protege entrada al +1R)</option>
+              <option value="false">Desactivado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Trailing Stop Monotónico (+1.5R)</label>
+            <select id="cfg-trailing">
+              <option value="true">Activado (Persigue ganancias)</option>
+              <option value="false">Desactivado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Filtro Adaptativo de Régimen</label>
+            <select id="cfg-regime">
+              <option value="true">Activado (Evita ruido / alta volatilidad)</option>
+              <option value="false">Desactivado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Kill Switch Duro (Cerrar Posiciones)</label>
+            <select id="cfg-ks-close">
+              <option value="true">Sí — cerrar posiciones del bot</option>
+              <option value="false">No — solo pausar entradas</option>
+            </select>
+          </div>
+          <div class="field">
             <label>Filtro extra con IA (Gemini opcional)</label>
             <select id="cfg-ai">
               <option value="false">Desactivado (100% Matemático · $0)</option>
               <option value="true">Activado (Lee gráficos + titulares con Gemini)</option>
             </select>
           </div>
+          <div class="field">
+            <label>Si falla la API de IA (Fail-Safe)</label>
+            <select id="cfg-ai-fail">
+              <option value="copilot">Enviar a Copiloto (Seguro)</option>
+              <option value="reject">Rechazar señal (Estricto)</option>
+              <option value="allow">Usar motor matemático</option>
+            </select>
+          </div>
           <div class="field full" id="ai-key-wrap" style="display:none;">
             <label>Gemini API Key (opcional, se guarda solo en tu PC)</label>
             <input id="cfg-gemini-key" type="password" placeholder="Pega tu clave de Google AI Studio (opcional)" />
+          </div>
+          <div class="field">
+            <label>Telegram Bot Token (alertas + control remoto)</label>
+            <input id="cfg-tg-token" type="password" placeholder="Opcional (ej. 123456:ABC...)" />
+          </div>
+          <div class="field">
+            <label>Telegram Chat ID <a href="#" onclick="testTelegram();return false;" style="color:#60a5fa;margin-left:6px;">[Probar]</a></label>
+            <input id="cfg-tg-chat" type="text" placeholder="Tu Chat ID numérico" />
           </div>
           <div class="field full">
             <label>Activos Vigilados (clic para activar / desactivar)</label>
@@ -387,6 +475,39 @@
         </div>
         <div id="news-feed-list" class="news-list">
           <div class="empty">Cargando titulares en vivo...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- MULTI-SOURCE MARKET INTELLIGENCE & ANTI-FAKE-NEWS -->
+  <div class="section">
+    <div class="section-header">
+      <h2>
+        Inteligencia Multi-Fuente y Filtro Anti-Fake-News / Estafas
+        <span id="fng-badge" class="badge blue" style="margin-left:8px;">Fear &amp; Greed: —</span>
+        <span id="scam-badge" class="badge amber" style="margin-left:6px;">0 estafas/spam bloqueados</span>
+      </h2>
+      <div style="display:flex; align-items:center; gap:10px;">
+        <span class="hint">Tier 1/2 (Fed, Yahoo, MarketWatch, CoinDesk, ForexLive) + Tier 3 (Reddit con corroboración)</span>
+        <button id="btn-intel" class="btn btn-sm" onclick="refreshIntelNow()">Actualizar Inteligencia</button>
+      </div>
+    </div>
+    <div class="news-grid">
+      <div>
+        <div style="font-size:0.82rem; font-weight:700; color:var(--muted); margin-bottom:8px; text-transform:uppercase;">
+          Señales Verificadas (Multi-Fuente / Tier 1-2)
+        </div>
+        <div id="intel-verified-list" class="news-list">
+          <div class="empty">Haz clic en "Actualizar Inteligencia" o "Escanear Ahora".</div>
+        </div>
+      </div>
+      <div>
+        <div style="font-size:0.82rem; font-weight:700; color:var(--muted); margin-bottom:8px; text-transform:uppercase;">
+          Rumores Sociales en Observación (Sin confirmar — no bloquean solos)
+        </div>
+        <div id="intel-rumors-list" class="news-list">
+          <div class="empty">Sin rumores sociales pendientes de corroboración.</div>
         </div>
       </div>
     </div>
@@ -483,14 +604,44 @@ function renderState(st) {
 
   // Badges
   const mt5Badge = document.getElementById('mt5-badge');
+  const isSim = Boolean(bot.simulation_mode || acc.is_paper);
+  const simBadge = document.getElementById('sim-badge');
+  const simBtn = document.getElementById('btn-toggle-sim');
+  if (isSim) {
+    simBadge.className = 'badge green';
+    simBadge.textContent = 'MODO SIMULACIÓN ACTIVO ($0 riesgo real)';
+    simBtn.textContent = 'Cambiar a MetaTrader 5';
+  } else {
+    simBadge.className = 'badge blue';
+    simBadge.textContent = 'Conectado a MetaTrader 5';
+    simBtn.textContent = 'Activar Simulación ($0 riesgo)';
+  }
+
   if (acc.connected) {
     mt5Badge.className = 'badge green';
-    mt5Badge.innerHTML = `<span class="dot"></span> MT5 Conectado (#${acc.login})`;
+    mt5Badge.innerHTML = `<span class="dot"></span> ${isSim ? 'Simulador Activo' : 'MT5 Conectado (#' + acc.login + ')'}`;
     document.getElementById('account-meta').textContent =
       `${acc.server} · ${acc.company} · Apalancamiento 1:${acc.leverage} · AlgoTrading: ${acc.trade_allowed ? 'Activo' : 'DESACTIVADO'}`;
   } else {
     mt5Badge.className = 'badge red';
     mt5Badge.innerHTML = `<span class="dot"></span> MT5 Desconectado`;
+  }
+
+  // Daily Report card
+  const rep = st.latest_report;
+  if (rep && rep.what_if_real_money && rep.cumulative) {
+    const w = rep.what_if_real_money;
+    const cm = rep.cumulative;
+    document.getElementById('rep-500').textContent = `$${w.start_500_now_usd.toFixed(2)}`;
+    document.getElementById('rep-500-diff').innerHTML = `<strong class="${w.start_500_diff_usd >= 0 ? 'pos' : 'neg'}">${w.start_500_diff_usd >= 0 ? '+' : ''}$${w.start_500_diff_usd.toFixed(2)} (${cm.roi_pct >= 0 ? '+' : ''}${cm.roi_pct}%)</strong>`;
+    document.getElementById('rep-50').textContent = `$${w.start_50_now_usd.toFixed(2)}`;
+    document.getElementById('rep-50-diff').textContent = `${w.start_50_diff_usd >= 0 ? '+' : ''}$${w.start_50_diff_usd.toFixed(2)} · Fecha: ${rep.date}`;
+    document.getElementById('rep-pf').textContent = `PF ${cm.profit_factor} · WR ${cm.win_rate_pct}%`;
+    document.getElementById('rep-dd').textContent = `Drawdown Máx: ${cm.max_drawdown_pct}% · ${cm.total_trades} ops`;
+    const lightEl = document.getElementById('rep-light');
+    lightEl.textContent = rep.readiness.light;
+    lightEl.className = `value ${rep.readiness.light === 'VERDE' ? 'pos' : rep.readiness.light === 'ROJO' ? 'neg' : ''}`;
+    document.getElementById('rep-advice').textContent = rep.readiness.title;
   }
 
   const botBadge = document.getElementById('bot-badge');
@@ -626,13 +777,15 @@ function renderState(st) {
     document.getElementById('radar-tf-hint').textContent = `Marco activo: ${radar[0].tf_pair} · Directo de RoboForex-Pro`;
   }
   if (!radar.length) {
-    radarBody.innerHTML = `<tr><td colspan="7" class="empty">Haz clic en "Escanear Ahora" o "Iniciar Bot" para ver el análisis en vivo.</td></tr>`;
+    radarBody.innerHTML = `<tr><td colspan="8" class="empty">Haz clic en "Escanear Ahora" o "Iniciar Bot" para ver el análisis en vivo.</td></tr>`;
   } else {
     radarBody.innerHTML = radar.map(r => {
       const trClass = (r.trend_h4 || '').includes('Alcista') ? 'green'
         : (r.trend_h4 || '').includes('Bajista') ? 'red' : 'amber';
       const ns = r.news_sentiment || '—';
       const nsClass = ns === 'Positivo' ? 'green' : ns === 'Alerta Negativa' ? 'red' : ns === 'Cautela' ? 'amber' : 'blue';
+      const regLabel = r.regime_label || '—';
+      const regClass = (r.regime || '').includes('TRENDING') ? 'green' : r.regime === 'HIGH_VOLATILITY' ? 'red' : r.regime === 'COMPRESSION' ? 'blue' : 'amber';
       const secLabel = r.sector === 'crypto' ? 'Cripto' : r.sector === 'index' ? 'Índice' : r.sector === 'stock' ? 'Acción' : r.sector === 'forex' ? 'Forex' : r.sector === 'metal' ? 'Oro' : r.sector;
       return `
         <tr>
@@ -640,6 +793,7 @@ function renderState(st) {
           <td>${secLabel}</td>
           <td>${r.price ?? '—'}</td>
           <td><span class="badge ${trClass}">${r.trend_h4 || '—'}</span></td>
+          <td><span class="badge ${regClass}">${regLabel}</span></td>
           <td>${r.rsi_h1 ?? '—'}</td>
           <td><span class="badge ${nsClass}">${ns}</span></td>
           <td style="font-size:0.8rem;color:${(r.status||'').includes('SEÑAL') ? '#34d399' : 'var(--muted)'}">${r.status}</td>
@@ -647,6 +801,39 @@ function renderState(st) {
       `;
     }).join('');
   }
+
+  // Market Intelligence & Anti-Scam
+  const intel = st.intel || {};
+  const fng = intel.fear_greed || {};
+  document.getElementById('fng-badge').textContent = fng.value != null
+    ? `Fear & Greed: ${fng.value}/100 (${fng.classification})`
+    : 'Fear & Greed: —';
+  const ic = intel.counts || {};
+  document.getElementById('scam-badge').textContent = `${ic.scam_filtered || 0} estafas/spam bloqueados`;
+
+  const ivEl = document.getElementById('intel-verified-list');
+  const vFeed = intel.verified_feed || [];
+  ivEl.innerHTML = vFeed.length ? vFeed.map(x => `
+    <div class="news-item">
+      <a href="${x.url}" target="_blank" rel="noopener noreferrer">${x.title}</a>
+      <div class="news-meta">
+        <span class="badge green" style="padding:1px 7px;font-size:0.7rem;">Tier ${x.tier} · ${x.source} · Confianza ${Math.round(x.trust_score*100)}%</span>
+        <span>${(x.matched_symbols || []).join(', ') || x.scope}</span>
+      </div>
+    </div>
+  `).join('') : `<div class="empty">Sin elementos verificados aún.</div>`;
+
+  const irEl = document.getElementById('intel-rumors-list');
+  const rFeed = intel.social_rumors || [];
+  irEl.innerHTML = rFeed.length ? rFeed.map(x => `
+    <div class="news-item">
+      <a href="${x.url}" target="_blank" rel="noopener noreferrer">${x.title}</a>
+      <div class="news-meta">
+        <span class="badge amber" style="padding:1px 7px;font-size:0.7rem;">Rumor · ${x.source} (${x.engagement} pts)</span>
+        <span>${(x.matched_symbols || []).join(', ') || x.scope}</span>
+      </div>
+    </div>
+  `).join('') : `<div class="empty">Sin rumores sociales pendientes de corroboración.</div>`;
 
   // News & Macro Calendar
   const newsData = st.news || {};
@@ -732,7 +919,14 @@ function renderState(st) {
     document.getElementById('cfg-risk').value = cfg.risk_pct;
     document.getElementById('cfg-daily-loss').value = cfg.daily_max_loss_pct;
     document.getElementById('cfg-news').value = String(cfg.use_news_shield !== false);
+    document.getElementById('cfg-intel').value = String(cfg.use_market_intel !== false);
+    document.getElementById('cfg-breakeven').value = String(cfg.enable_breakeven !== false);
+    document.getElementById('cfg-trailing').value = String(cfg.enable_trailing !== false);
+    document.getElementById('cfg-regime').value = String(cfg.use_regime_filter !== false);
+    document.getElementById('cfg-ks-close').value = String(cfg.kill_switch_close_positions !== false);
     document.getElementById('cfg-ai').value = String(Boolean(cfg.use_ai_filter));
+    document.getElementById('cfg-ai-fail').value = cfg.ai_fail_mode || 'copilot';
+    document.getElementById('cfg-tg-chat').value = cfg.telegram_chat_id || '';
     document.getElementById('ai-key-wrap').style.display = cfg.use_ai_filter ? 'block' : 'none';
     selectedWatchlist = new Set(cfg.watchlist || []);
     renderWatchlistChips();
@@ -778,13 +972,59 @@ async function saveConfig() {
     risk_pct: parseFloat(document.getElementById('cfg-risk').value),
     daily_max_loss_pct: parseFloat(document.getElementById('cfg-daily-loss').value),
     use_news_shield: document.getElementById('cfg-news').value === 'true',
+    use_market_intel: document.getElementById('cfg-intel').value === 'true',
+    enable_breakeven: document.getElementById('cfg-breakeven').value === 'true',
+    enable_trailing: document.getElementById('cfg-trailing').value === 'true',
+    use_regime_filter: document.getElementById('cfg-regime').value === 'true',
+    kill_switch_close_positions: document.getElementById('cfg-ks-close').value === 'true',
     use_ai_filter: document.getElementById('cfg-ai').value === 'true',
+    ai_fail_mode: document.getElementById('cfg-ai-fail').value,
     gemini_api_key: document.getElementById('cfg-gemini-key').value,
+    telegram_bot_token: document.getElementById('cfg-tg-token').value,
+    telegram_chat_id: document.getElementById('cfg-tg-chat').value,
     watchlist: Array.from(selectedWatchlist),
   };
   await api('/api/config', 'POST', payload);
   showToast('Configuración guardada correctamente.');
   refresh();
+}
+
+async function toggleSimulationMode() {
+  if (!currentState) return;
+  const nextVal = !Boolean(currentState.bot.simulation_mode);
+  await api('/api/config', 'POST', { simulation_mode: nextVal });
+  showToast(nextVal ? 'Modo SIMULACIÓN activado ($0 riesgo real).' : 'Cambiado a modo MetaTrader 5.');
+  refresh();
+}
+
+async function resetPaperAccount(amount) {
+  if (!confirm(`¿Reiniciar el simulador Paper Trading a $${amount}?`)) return;
+  await api('/api/paper/reset', 'POST', { initial_balance: amount });
+  showToast(`Simulador reiniciado con $${amount}.`);
+  refresh();
+}
+
+async function generateDailyReport() {
+  const res = await api('/api/reports/generate', 'POST');
+  showToast(res.ok ? `Reporte ${res.report.date} generado (Semáforo: ${res.report.readiness.light}).` : 'No se pudo generar reporte.');
+  refresh();
+}
+
+async function refreshIntelNow() {
+  const btn = document.getElementById('btn-intel');
+  btn.disabled = true; btn.textContent = 'Actualizando...';
+  try {
+    await api('/api/intel/refresh', 'POST');
+    showToast('Inteligencia multi-fuente y filtro anti-estafas actualizados.');
+  } finally {
+    btn.disabled = false; btn.textContent = 'Actualizar Inteligencia';
+    refresh();
+  }
+}
+
+async function testTelegram() {
+  const res = await api('/api/telegram/test', 'POST');
+  showToast(res.ok ? 'Mensaje de prueba enviado a Telegram.' : 'Configura y guarda tu Token y Chat ID primero.');
 }
 
 async function applyPreset(preset) {
