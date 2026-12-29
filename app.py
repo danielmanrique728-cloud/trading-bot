@@ -14,23 +14,32 @@ from pydantic import BaseModel
 
 from bot_runner import TradingBotRunner
 from mt5_bridge import MT5Bridge
+from telegram_commander import TelegramCommander
 
 BASE_DIR = Path(__file__).parent
 STATIC_DIR = BASE_DIR / "static"
 
 bridge = MT5Bridge()
 runner = TradingBotRunner(bridge)
+commander = TelegramCommander(runner)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    bridge.ensure_connected()
-    if runner.config.get("auto_resume"):
-        runner.log_event("info", "Servidor reiniciado/actualizado — reanudando el bot automáticamente.")
-        runner.start()
+    if runner.config.get("simulation_mode", False):
+        runner.log_event("info", "Modo SIMULACIÓN activo (Paper Trading con $0 reales en riesgo).")
+        if runner.config.get("auto_start_sim", False) or runner.config.get("auto_resume", False):
+            runner.start()
     else:
-        runner.log_event("info", "Panel de control listo. Haz clic en 'Escanear Ahora' o 'Iniciar Bot'.")
+        bridge.ensure_connected()
+        if runner.config.get("auto_resume", False):
+            runner.log_event("info", "Servidor reiniciado/actualizado — reanudando el bot automáticamente.")
+            runner.start()
+        else:
+            runner.log_event("info", "Panel de control listo. Haz clic en 'Escanear Ahora' o 'Iniciar Bot'.")
+    commander.start()
     yield
+    commander.stop()
     runner.stop("Servidor reiniciando/detenido.", clear_auto_resume=False)
     bridge.shutdown()
 
@@ -43,8 +52,14 @@ class ModePayload(BaseModel):
     mode: str
 
 
+class PaperResetPayload(BaseModel):
+    initial_balance: float = 500.0
+
+
 class ConfigPayload(BaseModel):
     mode: str | None = None
+    simulation_mode: bool | None = None
+    paper_initial_balance: float | None = None
     strategy_profile: str | None = None
     watchlist: list[str] | None = None
     risk_pct: float | None = None
@@ -52,9 +67,24 @@ class ConfigPayload(BaseModel):
     max_consec_losses: int | None = None
     max_open_trades: int | None = None
     max_per_sector: int | None = None
+    max_slippage_sl_pct: float | None = None
+    enable_breakeven: bool | None = None
+    breakeven_trigger_r: float | None = None
+    enable_trailing: bool | None = None
+    trailing_start_r: float | None = None
+    trailing_distance_r: float | None = None
+    max_hold_hours: float | None = None
+    kill_switch_close_positions: bool | None = None
+    use_regime_filter: bool | None = None
     use_news_shield: bool | None = None
+    use_market_intel: bool | None = None
     use_ai_filter: bool | None = None
+    ai_fail_mode: str | None = None
+    gemini_model: str | None = None
     gemini_api_key: str | None = None
+    telegram_bot_token: str | None = None
+    telegram_chat_id: str | None = None
+    mt5_terminal_path: str | None = None
 
 
 class PresetPayload(BaseModel):
@@ -66,6 +96,18 @@ async def index():
     return FileResponse(STATIC_DIR / "index.html")
 
 
+@app.get("/api/health")
+async def health():
+    return {
+        "ok": True,
+        "running": runner.running,
+        "mode": runner.config.get("mode", "copilot"),
+        "simulation_mode": bool(runner.config.get("simulation_mode", False)),
+        "last_scan_at": runner.last_scan_at,
+        "kill_switch_triggered": runner.kill_switch_triggered,
+    }
+
+
 @app.get("/api/state")
 async def get_state():
     return await runner.get_full_state()
@@ -73,7 +115,7 @@ async def get_state():
 
 @app.get("/api/symbols")
 async def list_symbols():
-    return {"symbols": bridge.get_available_symbols()}
+    return {"symbols": runner.active_broker.get_available_symbols()}
 
 
 @app.post("/api/bot/start")
@@ -107,6 +149,31 @@ async def refresh_news():
     return {"ok": True, "news": summary}
 
 
+@app.post("/api/intel/refresh")
+async def refresh_intel():
+    summary = await runner.refresh_intel_now(force=True)
+    return {"ok": True, "intel": summary}
+
+
+@app.post("/api/reports/generate")
+async def generate_report():
+    rep = await runner.generate_daily_report_now(send_telegram=False)
+    return {"ok": True, "report": rep}
+
+
+@app.get("/api/reports/latest")
+async def latest_report():
+    return {"ok": True, "report": runner.last_report}
+
+
+@app.post("/api/paper/reset")
+async def reset_paper(payload: PaperResetPayload):
+    runner.paper_broker.reset_account(payload.initial_balance)
+    runner.update_config({"paper_initial_balance": payload.initial_balance})
+    runner.log_event("warn", f"Simulador Paper Trading reiniciado con saldo ${payload.initial_balance:.2f}.")
+    return {"ok": True, "balance": payload.initial_balance}
+
+
 @app.post("/api/config/preset")
 async def apply_preset(payload: PresetPayload):
     cfg = runner.apply_preset_watchlist(payload.preset)
@@ -116,11 +183,17 @@ async def apply_preset(payload: PresetPayload):
 @app.post("/api/config")
 async def save_config(payload: ConfigPayload):
     data = {k: v for k, v in payload.model_dump().items() if v is not None}
-    # No sobrescribir gemini_api_key si el usuario dejó el campo vacío
-    if "gemini_api_key" in data and not data["gemini_api_key"].strip():
-        del data["gemini_api_key"]
+    for secret_key in ("gemini_api_key", "telegram_bot_token"):
+        if secret_key in data and not str(data[secret_key]).strip():
+            del data[secret_key]
     cfg = runner.update_config(data)
     return {"ok": True, "config": cfg}
+
+
+@app.post("/api/telegram/test")
+async def test_telegram():
+    ok = await runner._notify("✅ Prueba de conexión exitosa desde el Bot de Trading MT5.", force=True)
+    return {"ok": ok}
 
 
 @app.post("/api/signals/{signal_id}/approve")
@@ -135,7 +208,7 @@ async def reject_signal(signal_id: str):
 
 @app.post("/api/positions/{ticket}/close")
 async def close_position(ticket: int):
-    ok, msg = bridge.close_position(ticket)
+    ok, msg = runner.active_broker.close_position(ticket)
     runner.log_event("success" if ok else "error", msg)
     return {"ok": ok, "message": msg}
 
@@ -143,6 +216,6 @@ async def close_position(ticket: int):
 @app.post("/api/emergency-close-all")
 async def emergency_close_all():
     runner.stop("BOTÓN DE EMERGENCIA activado.")
-    res = bridge.emergency_close_all()
+    res = runner.active_broker.emergency_close_all()
     runner.log_event("warn", f"Emergencia: cerradas {len(res['closed'])} posiciones.")
     return {"ok": True, "result": res}

@@ -1,38 +1,54 @@
 """
-Controlador principal del bot (Opción C: Modo Copiloto / Modo Automático).
-Incluye:
-  - Escaneo multi-temporal (H1/H4 o M15/H1 según perfil elegido)
-  - Escudo gratuito de Calendario Económico (bloquea entradas ±30 min en noticias USD de alto impacto)
-  - Lector gratuito de noticias RSS por activo (bloquea compras ante alertas negativas graves)
-  - Filtro opcional de IA (Gemini API) que además recibe los titulares en vivo
-  - Límite de correlación por sector y Freno Diario de pérdidas (Kill Switch)
+Controlador principal del bot (Modo Copiloto / Modo Automático + Simulador Realista).
+Integra:
+  - Doble bróker transparente: MetaTrader 5 (Demo/Real) o PaperBroker (Simulación realista 24/7)
+  - Motor multi-temporal (H1/H4 o M15/H1) + Detector Adaptativo de Régimen de Mercado
+  - Persistencia SQLite (velas procesadas, señales, historial, posiciones gestionadas)
+  - Gestión activa post-entrada: Breakeven automático (+1R), Trailing Stop monotónico y Max Hold
+  - Escudo de Noticias multi-divisa (USD/EUR/JPY/GBP) + Inteligencia Multi-Fuente Anti-Fake-News/Estafas
+  - Filtro opcional de IA (Gemini API) con política fail-safe
+  - Kill Switch duro (cierra posiciones del bot) + Reportes Diarios "¿Qué hubiera pasado con dinero real?"
+  - Notificaciones y Control Remoto por Telegram + Heartbeat para Watchdog 24/7
 """
 from __future__ import annotations
 
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
-from ai_filter import evaluate_signal_with_gemini
+from ai_filter import DEFAULT_GEMINI_MODEL, evaluate_signal_with_gemini
+from daily_reporter import generate_daily_report
 from engine_strategy import (
     DEFAULT_WATCHLIST,
     M15_FAST_WATCHLIST,
     STRATEGY_PROFILES,
     LiveSignal,
     analyze_symbol_snapshot,
+    prepare_mtf_features,
 )
-from mt5_bridge import MT5Bridge
+from market_intel import MarketIntelligenceEngine
+from mt5_bridge import BOT_MAGIC, MT5Bridge
 from news_engine import NewsEngine
+from notifier import TelegramNotifier
+from paper_broker import PaperBroker
+from regime_detector import detect_market_regime
+from state_store import StateStore
 
 BASE_DIR = Path(__file__).parent
 CONFIG_FILE = BASE_DIR / "config.json"
-SIGNAL_LOG_FILE = BASE_DIR / "signals_history.json"
+STATE_DB_FILE = BASE_DIR / "bot_state.db"
+PAPER_DB_FILE = BASE_DIR / "paper_broker.db"
+HEARTBEAT_FILE = BASE_DIR / "bot_heartbeat.json"
+REPORTS_DIR = BASE_DIR / "reports"
 
 
 DEFAULT_CONFIG = {
     "mode": "copilot",  # "copilot" | "auto"
+    "simulation_mode": False,  # True = PaperBroker realista; False = MetaTrader 5
+    "paper_initial_balance": 500.0,
     "strategy_profile": "squeeze_brk20",
     "watchlist": DEFAULT_WATCHLIST,
     "risk_pct": 1.0,
@@ -42,61 +58,138 @@ DEFAULT_CONFIG = {
     "max_per_sector": 1,
     "scan_interval_sec": 30,
     "signal_expiry_min": 20,
+    "max_slippage_sl_pct": 25.0,
+    "enable_breakeven": False,
+    "breakeven_trigger_r": 1.0,
+    "enable_trailing": False,
+    "trailing_start_r": 1.5,
+    "trailing_distance_r": 0.8,
+    "max_hold_hours": 0.0,
+    "kill_switch_close_positions": True,
+    "use_regime_filter": True,
     "use_news_shield": True,
+    "use_market_intel": True,
     "use_ai_filter": False,
+    "ai_fail_mode": "copilot",  # "copilot" | "reject" | "allow"
+    "gemini_model": DEFAULT_GEMINI_MODEL,
     "gemini_api_key": "",
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
+    "mt5_terminal_path": "",
     "auto_resume": False,
+    "auto_start_sim": False,
 }
 
 
 class TradingBotRunner:
-    def __init__(self, bridge: MT5Bridge) -> None:
+    def __init__(
+        self,
+        bridge: MT5Bridge,
+        db_path: Optional[Path] = None,
+        paper_db_path: Optional[Path] = None,
+        reports_dir: Optional[Path] = None,
+        config_path: Optional[Path] = None,
+    ) -> None:
         self.bridge = bridge
-        self.news = NewsEngine(blackout_minutes=30)
+        self.config_path = Path(config_path) if config_path else CONFIG_FILE
         self.config: dict = self._load_config()
+        self.paper_broker = PaperBroker(
+            paper_db_path or PAPER_DB_FILE,
+            initial_balance=float(self.config.get("paper_initial_balance", 500.0)),
+            market_bridge=self.bridge,
+        )
+        self.reports_dir = Path(reports_dir) if reports_dir else REPORTS_DIR
+        self.news = NewsEngine(blackout_minutes=30)
+        self.intel = MarketIntelligenceEngine()
+        self.store = StateStore(db_path or STATE_DB_FILE)
+        self.notifier = TelegramNotifier()
         self.running: bool = False
         self.kill_switch_triggered: bool = False
         self.kill_switch_reason: str = ""
         self.last_scan_at: Optional[str] = None
+        self.last_report: Optional[dict] = self._load_latest_report()
+        self._last_auto_report_date: Optional[str] = None
         self.radar: list[dict] = []
-        self.pending_signals: dict[str, LiveSignal] = {}
-        self.signal_history: list[dict] = self._load_signal_history()
-        self.activity_log: list[dict] = []
-        self._processed_bars: set[tuple[str, str]] = set()
+        self.pending_signals: dict[str, LiveSignal] = self._load_pending_signals()
+        self.signal_history: list[dict] = self.store.load_signal_history(100)
+        self.activity_log: list[dict] = self.store.load_activity(80)
         self._task: Optional[asyncio.Task] = None
 
+    @property
+    def active_broker(self):
+        return self.paper_broker if self.config.get("simulation_mode", False) else self.bridge
+
     def _load_config(self) -> dict:
-        if CONFIG_FILE.exists():
+        merged = dict(DEFAULT_CONFIG)
+        if self.config_path.exists():
             try:
-                saved = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-                merged = dict(DEFAULT_CONFIG)
+                saved = json.loads(self.config_path.read_text(encoding="utf-8"))
                 merged.update(saved)
-                return merged
             except Exception:
                 pass
-        return dict(DEFAULT_CONFIG)
+        if os.environ.get("TRADING_BOT_SIMULATION", "").strip().lower() in ("1", "true", "yes"):
+            merged["simulation_mode"] = True
+            merged["auto_start_sim"] = True
+        return merged
 
     def save_config(self) -> None:
-        CONFIG_FILE.write_text(json.dumps(self.config, indent=2, ensure_ascii=False), encoding="utf-8")
+        self.config_path.write_text(json.dumps(self.config, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    def _load_signal_history(self) -> list[dict]:
-        if SIGNAL_LOG_FILE.exists():
+    def _load_latest_report(self) -> Optional[dict]:
+        if not self.reports_dir.exists():
+            return None
+        files = sorted(self.reports_dir.glob("report_*.json"), reverse=True)
+        if not files:
+            return None
+        try:
+            return json.loads(files[0].read_text(encoding="utf-8"))
+        except Exception:
+            return None
+
+    def _load_pending_signals(self) -> dict[str, LiveSignal]:
+        out: dict[str, LiveSignal] = {}
+        for item in self.store.load_pending_signals():
             try:
-                return json.loads(SIGNAL_LOG_FILE.read_text(encoding="utf-8"))[-100:]
+                sig = LiveSignal(**item)
+                out[sig.id] = sig
             except Exception:
-                pass
-        return []
+                continue
+        return out
 
-    def _save_signal_history(self) -> None:
-        SIGNAL_LOG_FILE.write_text(
-            json.dumps(self.signal_history[-100:], indent=2, ensure_ascii=False),
-            encoding="utf-8",
+    def _record_signal_history(self, sig: LiveSignal) -> None:
+        d = sig.to_dict()
+        self.signal_history.insert(0, d)
+        self.signal_history = self.signal_history[:100]
+        self.store.append_signal_history(d)
+
+    def _write_heartbeat(self) -> None:
+        try:
+            payload = {
+                "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+                "running": self.running,
+                "mode": self.config.get("mode", "copilot"),
+                "simulation_mode": bool(self.config.get("simulation_mode", False)),
+                "last_scan_at": self.last_scan_at,
+                "kill_switch": self.kill_switch_triggered,
+            }
+            HEARTBEAT_FILE.write_text(json.dumps(payload), encoding="utf-8")
+        except Exception:
+            pass
+
+    async def _notify(self, text: str, dedupe_key: Optional[str] = None, force: bool = False) -> bool:
+        return await self.notifier.send(
+            self.config.get("telegram_bot_token"),
+            self.config.get("telegram_chat_id"),
+            text,
+            dedupe_key=dedupe_key,
+            force=force,
         )
 
     def log_event(self, level: str, message: str) -> None:
         now = datetime.now().strftime("%H:%M:%S")
         self.activity_log.insert(0, {"time": now, "level": level, "message": message})
         self.activity_log = self.activity_log[:80]
+        self.store.append_activity(now, level, message)
 
     def update_config(self, updates: dict) -> dict:
         allowed_keys = set(DEFAULT_CONFIG.keys())
@@ -107,6 +200,8 @@ class TradingBotRunner:
                 continue
             if k == "strategy_profile" and v not in STRATEGY_PROFILES:
                 continue
+            if k == "ai_fail_mode" and v not in ("copilot", "reject", "allow"):
+                continue
             if k == "risk_pct":
                 v = max(0.25, min(float(v), 3.0))
             if k == "daily_max_loss_pct":
@@ -115,11 +210,24 @@ class TradingBotRunner:
                 v = max(1, min(int(v), 5))
             if k == "max_per_sector":
                 v = max(1, min(int(v), 2))
+            if k == "max_slippage_sl_pct":
+                v = max(5.0, min(float(v), 50.0))
+            if k == "breakeven_trigger_r":
+                v = max(0.5, min(float(v), 2.5))
+            if k == "trailing_start_r":
+                v = max(1.0, min(float(v), 4.0))
+            if k == "trailing_distance_r":
+                v = max(0.3, min(float(v), 2.0))
+            if k == "max_hold_hours":
+                v = max(0.0, min(float(v), 240.0))
+            if k == "paper_initial_balance":
+                v = max(25.0, min(float(v), 100000.0))
             self.config[k] = v
         self.save_config()
+        sim_lbl = "SIMULACIÓN" if self.config.get("simulation_mode") else "MT5"
         self.log_event(
             "info",
-            f"Configuración actualizada (modo: {self.config['mode']}, perfil: {self.config['strategy_profile']}, noticias: {'ON' if self.config.get('use_news_shield', True) else 'OFF'}).",
+            f"Configuración actualizada ({sim_lbl} | modo: {self.config['mode']} | perfil: {self.config['strategy_profile']}).",
         )
         return self.public_config()
 
@@ -132,6 +240,10 @@ class TradingBotRunner:
         c = dict(self.config)
         c["has_gemini_key"] = bool(c.get("gemini_api_key", "").strip())
         c["gemini_api_key"] = ""
+        c["has_telegram"] = self.notifier.is_configured(
+            c.get("telegram_bot_token"), c.get("telegram_chat_id")
+        )
+        c["telegram_bot_token"] = ""
         return c
 
     def start(self) -> None:
@@ -143,7 +255,9 @@ class TradingBotRunner:
         if not self.config.get("auto_resume"):
             self.config["auto_resume"] = True
             self.save_config()
-        self.log_event("success", f"Bot iniciado en modo {'AUTOMÁTICO' if self.config['mode'] == 'auto' else 'COPILOTO'}.")
+        self._write_heartbeat()
+        sim_lbl = "SIMULACIÓN" if self.config.get("simulation_mode") else "MT5"
+        self.log_event("success", f"Bot iniciado ({sim_lbl}) en modo {'AUTOMÁTICO' if self.config['mode'] == 'auto' else 'COPILOTO'}.")
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
 
@@ -152,6 +266,7 @@ class TradingBotRunner:
         if clear_auto_resume and self.config.get("auto_resume"):
             self.config["auto_resume"] = False
             self.save_config()
+        self._write_heartbeat()
         self.log_event("warn", f"Bot detenido: {reason}")
 
     async def _loop(self) -> None:
@@ -170,12 +285,12 @@ class TradingBotRunner:
             created = datetime.fromisoformat(sig.created_at)
             if now - created > timedelta(minutes=expiry_min):
                 sig.status = "expired"
-                self.signal_history.insert(0, sig.to_dict())
-                self._save_signal_history()
+                self._record_signal_history(sig)
+                self.store.delete_pending_signal(sid)
                 del self.pending_signals[sid]
                 self.log_event("info", f"Señal {sig.symbol} ({sig.direction}) expiró sin confirmación.")
 
-    def _check_kill_switch(self, acc: dict) -> bool:
+    async def _check_kill_switch(self, acc: dict) -> bool:
         if not acc.get("connected"):
             return False
         bal = float(acc.get("balance", 0.0))
@@ -184,17 +299,190 @@ class TradingBotRunner:
         max_loss_pct = float(self.config.get("daily_max_loss_pct", 3.0))
         max_consec = int(self.config.get("max_consec_losses", 3))
 
+        triggered_reason = None
         if bal > 0 and today_pnl < 0 and (abs(today_pnl) / bal * 100.0) >= max_loss_pct:
-            self.kill_switch_triggered = True
-            self.kill_switch_reason = f"Límite de pérdida diaria alcanzado (${today_pnl:.2f} / -{max_loss_pct}%)."
-            self.stop(self.kill_switch_reason)
-            return True
-        if consec >= max_consec:
-            self.kill_switch_triggered = True
-            self.kill_switch_reason = f"Freno de racha: {consec} pérdidas seguidas hoy."
-            self.stop(self.kill_switch_reason)
-            return True
-        return False
+            triggered_reason = f"Límite de pérdida diaria alcanzado (${today_pnl:.2f} / -{max_loss_pct}%)."
+        elif consec >= max_consec:
+            triggered_reason = f"Freno de racha: {consec} pérdidas seguidas hoy."
+
+        if not triggered_reason:
+            return False
+
+        self.kill_switch_triggered = True
+        self.kill_switch_reason = triggered_reason
+        self.stop(triggered_reason)
+
+        closed_info = ""
+        if self.config.get("kill_switch_close_positions", True):
+            res = await asyncio.to_thread(self.active_broker.close_bot_positions)
+            n_closed = len(res.get("closed", []))
+            if n_closed > 0:
+                closed_info = f" Se cerraron automáticamente {n_closed} posiciones del bot."
+                self.log_event("warn", f"Kill Switch cerró {n_closed} posiciones abiertas del bot.")
+
+        await self._notify(
+            f"🛑 KILL SWITCH ACTIVADO\n{triggered_reason}{closed_info}",
+            dedupe_key="kill_switch",
+            force=True,
+        )
+        return True
+
+    async def generate_daily_report_now(self, send_telegram: bool = True) -> dict:
+        broker = self.active_broker
+        acc = await asyncio.to_thread(broker.get_account_status)
+        open_pos = await asyncio.to_thread(broker.get_open_positions) if acc.get("connected") else []
+        history = await asyncio.to_thread(broker.get_recent_history, 90) if acc.get("connected") else []
+        watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        mode_lbl = "SIMULACIÓN" if self.config.get("simulation_mode") else "MT5 DEMO/REAL"
+
+        bt_path = self.reports_dir / "backtest_baseline.json"
+        bt_summary = None
+        if bt_path.exists():
+            try:
+                bt_summary = json.loads(bt_path.read_text(encoding="utf-8"))
+            except Exception:
+                bt_summary = None
+
+        rep = generate_daily_report(
+            self.reports_dir,
+            acc,
+            history,
+            open_pos,
+            mode_label=mode_lbl,
+            radar=self.radar,
+            signal_history=self.signal_history,
+            news_summary=self.news.get_dashboard_summary(watchlist),
+            intel_summary=self.intel.get_summary(watchlist),
+            config=self.public_config(),
+            backtest_summary=bt_summary,
+        )
+        try:
+            from excel_tracker import build_excel_tracker
+
+            xlsx_path = await asyncio.to_thread(
+                build_excel_tracker,
+                reports_dir=self.reports_dir,
+                account=acc,
+                open_positions=open_pos,
+                history=history,
+                radar=self.radar,
+                signal_history=self.signal_history,
+                config=self.public_config(),
+                backtest_summary=bt_summary,
+            )
+            rep["excel_path"] = str(xlsx_path)
+        except Exception as exc:
+            self.log_event("warn", f"No se pudo actualizar el Excel tracker: {exc}")
+
+        self.last_report = rep
+        self.log_event("info", f"Reporte diario generado: {rep['date']} (Semáforo: {rep['readiness']['light']}).")
+        if send_telegram:
+            await self._notify(rep["telegram_summary"], dedupe_key=f"daily_rep_{rep['date']}", force=True)
+        return rep
+
+    async def manage_open_positions(self, open_positions: list[dict]) -> None:
+        broker = self.active_broker
+        bot_positions = [p for p in open_positions if int(p.get("magic", 0)) == BOT_MAGIC]
+        self.store.prune_closed_positions({int(p["ticket"]) for p in bot_positions})
+
+        enable_be = bool(self.config.get("enable_breakeven", True))
+        be_trigger_r = float(self.config.get("breakeven_trigger_r", 1.0))
+        enable_trail = bool(self.config.get("enable_trailing", True))
+        trail_start_r = float(self.config.get("trailing_start_r", 1.5))
+        trail_dist_r = float(self.config.get("trailing_distance_r", 0.8))
+        trail_step_r = 0.2
+        max_hold_hours = float(self.config.get("max_hold_hours", 0.0))
+
+        now_utc = datetime.now(timezone.utc)
+
+        for p in bot_positions:
+            ticket = int(p["ticket"])
+            symbol = str(p["symbol"])
+            direction = str(p["direction"])
+            entry = float(p["price_open"])
+            current = float(p["price_current"])
+            cur_sl = float(p["sl"])
+            cur_tp = float(p["tp"])
+
+            meta = self.store.get_managed_position(ticket)
+            if meta is None:
+                init_r = abs(entry - cur_sl) if cur_sl > 0 else 0.0
+                if init_r <= 0:
+                    continue
+                self.store.upsert_managed_position(
+                    ticket=ticket,
+                    symbol=symbol,
+                    direction=direction,
+                    entry_price=entry,
+                    initial_sl=cur_sl,
+                    initial_tp=cur_tp,
+                    initial_r=init_r,
+                )
+                meta = self.store.get_managed_position(ticket)
+                if meta is None:
+                    continue
+
+            init_r = float(meta["initial_r"])
+            if init_r <= 0:
+                continue
+
+            if max_hold_hours > 0 and meta.get("opened_at"):
+                try:
+                    opened_dt = datetime.fromisoformat(meta["opened_at"])
+                    if (now_utc - opened_dt) >= timedelta(hours=max_hold_hours):
+                        ok, msg = await asyncio.to_thread(broker.close_position, ticket)
+                        self.log_event("info" if ok else "error", f"Cierre por tiempo ({max_hold_hours}h): {msg}")
+                        if ok:
+                            await self._notify(f"⏱️ Posición #{ticket} ({symbol}) cerrada por tiempo máximo ({max_hold_hours}h).")
+                        continue
+                except Exception:
+                    pass
+
+            profit_r = ((current - entry) / init_r) if direction == "BUY" else ((entry - current) / init_r)
+            if profit_r <= 0:
+                continue
+
+            desired_sl: Optional[float] = None
+            reason_tag = ""
+
+            if enable_be and not meta["breakeven_done"] and profit_r >= be_trigger_r:
+                buffer_dist = init_r * 0.08
+                be_sl = (entry + buffer_dist) if direction == "BUY" else (entry - buffer_dist)
+                is_tighter = (be_sl > cur_sl) if direction == "BUY" else (cur_sl == 0 or be_sl < cur_sl)
+                if is_tighter:
+                    desired_sl = be_sl
+                    reason_tag = f"Breakeven (+{profit_r:.2f}R)"
+
+            if enable_trail and profit_r >= trail_start_r:
+                cand_sl = (current - trail_dist_r * init_r) if direction == "BUY" else (current + trail_dist_r * init_r)
+                min_step = trail_step_r * init_r
+                if direction == "BUY":
+                    if cand_sl > entry and (cand_sl - cur_sl) >= min_step:
+                        if desired_sl is None or cand_sl > desired_sl:
+                            desired_sl = cand_sl
+                            reason_tag = f"Trailing Stop (+{profit_r:.2f}R)"
+                else:
+                    if cand_sl < entry and (cur_sl == 0 or (cur_sl - cand_sl) >= min_step):
+                        if desired_sl is None or cand_sl < desired_sl:
+                            desired_sl = cand_sl
+                            reason_tag = f"Trailing Stop (+{profit_r:.2f}R)"
+
+            if desired_sl is not None:
+                ok, msg = await asyncio.to_thread(broker.modify_position_sl_tp, ticket, desired_sl, cur_tp)
+                if ok:
+                    self.store.upsert_managed_position(
+                        ticket=ticket,
+                        symbol=symbol,
+                        direction=direction,
+                        entry_price=entry,
+                        initial_sl=float(meta["initial_sl"]),
+                        initial_tp=float(meta["initial_tp"]),
+                        initial_r=init_r,
+                        breakeven_done=bool(meta["breakeven_done"] or "Breakeven" in reason_tag),
+                        trailing_sl=desired_sl,
+                    )
+                    self.log_event("success", f"{reason_tag} aplicado: {msg}")
+                    await self._notify(f"🛡️ {reason_tag} en {symbol} (#{ticket}): {msg}", dedupe_key=f"sl_{ticket}")
 
     def _can_open_in_sector(self, symbol: str, sector: str, open_positions: list[dict]) -> tuple[bool, str]:
         max_total = int(self.config.get("max_open_trades", 3))
@@ -214,47 +502,84 @@ class TradingBotRunner:
         summary = self.news.get_dashboard_summary(watchlist)
         self.log_event(
             "info",
-            f"Noticias y calendario actualizados ({len(summary['headlines_feed'])} titulares, {len(summary['macro']['upcoming_high_impact'])} eventos macro USD).",
+            f"Noticias y calendario actualizados ({len(summary['headlines_feed'])} titulares, {len(summary['macro']['upcoming_high_impact'])} eventos macro).",
+        )
+        return summary
+
+    async def refresh_intel_now(self, force: bool = True) -> dict:
+        watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+        summary = await self.intel.refresh(watchlist, force=force)
+        c = summary["counts"]
+        self.log_event(
+            "info",
+            f"Inteligencia multi-fuente actualizada ({c['verified']} verificadas, {c['rumors']} rumores sociales, {c['scam_filtered']} estafas/spam bloqueados).",
         )
         return summary
 
     async def scan_once(self) -> dict:
         self._expire_old_signals()
-        acc = await asyncio.to_thread(self.bridge.get_account_status)
+        self._write_heartbeat()
+        broker = self.active_broker
+        acc = await asyncio.to_thread(broker.get_account_status)
         if not acc.get("connected"):
-            self.log_event("error", "No se detecta conexión con MetaTrader 5. Asegúrate de tener MT5 abierto.")
+            self.log_event("error", "No se detecta conexión con MetaTrader 5. Activa Modo Simulación o abre MT5.")
             return {"ok": False, "error": acc.get("error", "MT5 desconectado")}
 
-        if self.running and self._check_kill_switch(acc):
+        if self.running and await self._check_kill_switch(acc):
             return {"ok": False, "error": self.kill_switch_reason}
 
+        # Generar reporte diario automático a partir de las 22:00 UTC (una vez al día)
+        now_utc = datetime.now(timezone.utc)
+        today_str = now_utc.strftime("%Y-%m-%d")
+        if self.running and now_utc.hour >= 22 and self._last_auto_report_date != today_str:
+            self._last_auto_report_date = today_str
+            try:
+                await self.generate_daily_report_now(send_telegram=True)
+            except Exception:
+                pass
+
         watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
-        # Actualizar calendario y noticias RSS (usa cache inteligente de 20-60 min, así no frena el escaneo)
         if self.config.get("use_news_shield", True):
             await self.news.refresh_watchlist_news(watchlist, force=False)
+        if self.config.get("use_market_intel", True):
+            await self.intel.refresh(watchlist, force=False)
 
-        open_positions = await asyncio.to_thread(self.bridge.get_open_positions)
+        open_positions = await asyncio.to_thread(broker.get_open_positions)
+        if self.running and open_positions:
+            await self.manage_open_positions(open_positions)
+            open_positions = await asyncio.to_thread(broker.get_open_positions)
+
         balance = float(acc["balance"])
-        risk_pct = float(self.config.get("risk_pct", 1.0))
+        base_risk_pct = float(self.config.get("risk_pct", 1.0))
+        use_regime = bool(self.config.get("use_regime_filter", True))
         profile_key = str(self.config.get("strategy_profile", "squeeze_brk20"))
         profile = STRATEGY_PROFILES.get(profile_key, STRATEGY_PROFILES["squeeze_brk20"])
         ltf_tf = profile["ltf"]
         htf_tf = profile["htf"]
+        tf_pair = f"{ltf_tf}/{htf_tf}"
 
         new_radar = []
         new_signals: list[LiveSignal] = []
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_iso = now_utc.isoformat()
         news_by_sym = self.news.get_dashboard_summary(watchlist)["by_symbol"]
 
         for sym in watchlist:
-            spec = await asyncio.to_thread(self.bridge.get_symbol_spec, sym)
+            spec = await asyncio.to_thread(broker.get_symbol_spec, sym)
             if spec is None:
                 continue
-            df_ltf = await asyncio.to_thread(self.bridge.fetch_candles, sym, ltf_tf, 320)
-            df_htf = await asyncio.to_thread(self.bridge.fetch_candles, sym, htf_tf, 260)
+            df_ltf = await asyncio.to_thread(broker.fetch_candles, sym, ltf_tf, 320)
+            df_htf = await asyncio.to_thread(broker.fetch_candles, sym, htf_tf, 260)
             if df_ltf is None or df_htf is None:
                 new_radar.append({"symbol": sym, "sector": "other", "status": "Descargando historial..."})
                 continue
+
+            # Evaluación de régimen de mercado
+            eff_risk = base_risk_pct
+            regime_info = None
+            if use_regime and len(df_ltf) >= 210:
+                feat = prepare_mtf_features(df_ltf, df_htf)
+                regime_info = detect_market_regime(feat)
+                eff_risk = round(base_risk_pct * regime_info.risk_multiplier, 3)
 
             radar_item, sig = analyze_symbol_snapshot(
                 symbol=sym,
@@ -262,37 +587,59 @@ class TradingBotRunner:
                 df_htf=df_htf,
                 spec=spec,
                 balance=balance,
-                risk_pct=risk_pct,
+                risk_pct=max(eff_risk, 0.25) if eff_risk > 0 else base_risk_pct,
                 profile_key=profile_key,
                 created_at_iso=now_iso,
             )
 
+            if regime_info is not None:
+                radar_item["regime"] = regime_info.regime
+                radar_item["regime_label"] = regime_info.label_es
+                radar_item["regime_risk_mult"] = regime_info.risk_multiplier
+                if regime_info.risk_multiplier <= 0.0 and sig is not None:
+                    radar_item["status"] = f"Bloqueado por régimen: {regime_info.label_es}"
+                    sig = None
+                elif not regime_info.allow_trend_setups and sig is not None and "Squeeze" not in sig.setup_name:
+                    radar_item["status"] = f"Régimen lateral: setup tendencial omitido"
+                    sig = None
+
             ns = news_by_sym.get(sym)
+            intel_sym = self.intel.get_symbol_intel(sym)
             radar_item["news_sentiment"] = ns["sentiment"] if ns else "—"
-            radar_item["news_alert"] = bool(ns and ns.get("alert_negative"))
+            radar_item["news_alert"] = bool(ns and (ns.get("alert_negative") or ns.get("alert_positive")))
+            radar_item["intel_verified"] = intel_sym["verified_count"]
+            radar_item["intel_rumors"] = intel_sym["rumor_count"]
 
             if any(p["symbol"] == sym for p in open_positions):
-                radar_item["status"] = "Operación abierta en MT5"
+                radar_item["status"] = "Operación abierta"
             new_radar.append(radar_item)
 
             if sig is not None:
-                bar_key = (sig.symbol, sig.bar_time)
-                if bar_key in self._processed_bars:
+                if self.store.is_bar_processed(sig.symbol, sig.bar_time):
                     continue
-                self._processed_bars.add(bar_key)
+                self.store.mark_bar_processed(sig.symbol, sig.bar_time)
 
-                # 1. Escudo de Noticias y Calendario Macro gratuito
+                # 1. Escudo de Noticias y Calendario Macro
                 if self.config.get("use_news_shield", True):
                     news_ok, news_note = self.news.check_news_guard_for_signal(sig.symbol, sig.direction)
                     sig.news_note = news_note
                     if not news_ok:
                         sig.status = "rejected"
-                        self.signal_history.insert(0, sig.to_dict())
-                        self._save_signal_history()
+                        self._record_signal_history(sig)
                         self.log_event("warn", news_note)
                         continue
 
-                # 2. Límite de correlación por sector
+                # 2. Escudo de Inteligencia Multi-Fuente Verificada (nunca bloquea por rumores aislados)
+                if self.config.get("use_market_intel", True):
+                    intel_ok, intel_note = self.intel.check_intel_guard(sig.symbol, sig.direction)
+                    if not intel_ok:
+                        sig.status = "rejected"
+                        sig.news_note = intel_note
+                        self._record_signal_history(sig)
+                        self.log_event("warn", intel_note)
+                        continue
+
+                # 3. Límite de correlación por sector
                 can_open, block_reason = self._can_open_in_sector(sig.symbol, sig.sector, open_positions)
                 if not can_open:
                     self.log_event("info", f"Señal en {sig.symbol} omitida: {block_reason}")
@@ -301,44 +648,88 @@ class TradingBotRunner:
 
         self.radar = new_radar
         self.last_scan_at = datetime.now().strftime("%H:%M:%S")
+        self._write_heartbeat()
+
+        max_slip = float(self.config.get("max_slippage_sl_pct", 25.0))
+        ai_fail_mode = str(self.config.get("ai_fail_mode", "copilot"))
+        gemini_model = str(self.config.get("gemini_model", DEFAULT_GEMINI_MODEL))
 
         for sig in sorted(new_signals, key=lambda x: x.score, reverse=True):
-            # 3. Filtro opcional de IA (Gemini) con titulares en vivo incluidos
+            force_copilot = False
+
             if self.config.get("use_ai_filter") and self.config.get("gemini_api_key", "").strip():
                 ns = news_by_sym.get(sig.symbol)
                 headlines = [h["title"] for h in (ns.get("headlines", []) if ns else [])]
-                ai_ok, ai_reason = await evaluate_signal_with_gemini(sig, self.config["gemini_api_key"], headlines)
-                sig.ai_verdict = "APROBAR" if ai_ok else "RECHAZAR"
+                intel_items = self.intel.get_symbol_intel(sig.symbol).get("verified_items", [])
+                headlines += [f"[Verificado:{x['source']}] {x['title']}" for x in intel_items[:3]]
+
+                verdict, ai_reason = await evaluate_signal_with_gemini(
+                    sig,
+                    self.config["gemini_api_key"],
+                    recent_headlines=headlines,
+                    tf_pair=tf_pair,
+                    model=gemini_model,
+                )
+                sig.ai_verdict = verdict
                 sig.ai_reason = ai_reason
-                if not ai_ok:
+
+                if verdict == "REJECT":
                     sig.status = "rejected"
-                    self.signal_history.insert(0, sig.to_dict())
-                    self._save_signal_history()
+                    self._record_signal_history(sig)
                     self.log_event("warn", f"Filtro IA descartó {sig.symbol}: {ai_reason}")
                     continue
+                if verdict == "ERROR":
+                    if ai_fail_mode == "reject":
+                        sig.status = "rejected"
+                        self._record_signal_history(sig)
+                        self.log_event("warn", f"IA no disponible (modo reject) — descartada {sig.symbol}: {ai_reason}")
+                        continue
+                    if ai_fail_mode == "copilot":
+                        force_copilot = True
+                        self.log_event("warn", f"IA no disponible — {sig.symbol} enviada a Copiloto para revisión humana.")
 
-            if self.running and self.config.get("mode") == "auto":
-                current_pos = await asyncio.to_thread(self.bridge.get_open_positions)
+            if self.running and self.config.get("mode") == "auto" and not force_copilot:
+                current_pos = await asyncio.to_thread(broker.get_open_positions)
                 can_open, reason = self._can_open_in_sector(sig.symbol, sig.sector, current_pos)
                 if not can_open:
                     self.log_event("info", f"Auto omitió {sig.symbol}: {reason}")
                     continue
-                ok, ticket, msg = await asyncio.to_thread(self.bridge.execute_signal, sig)
+                ok, ticket, msg = await asyncio.to_thread(broker.execute_signal, sig, max_slip)
                 if ok:
                     sig.status = "executed"
                     sig.order_ticket = ticket
+                    if ticket:
+                        self.store.upsert_managed_position(
+                            ticket=ticket,
+                            symbol=sig.symbol,
+                            direction=sig.direction,
+                            entry_price=sig.entry_price,
+                            initial_sl=sig.stop_loss,
+                            initial_tp=sig.take_profit,
+                            initial_r=abs(sig.entry_price - sig.stop_loss),
+                        )
                     self.log_event("success", f"AUTO ejecutó {sig.direction} {sig.symbol} ({sig.lot_size} lotes) — {msg}")
+                    await self._notify(
+                        f"🤖 AUTO ejecutó {sig.direction} {sig.symbol}\n"
+                        f"Lotes: {sig.lot_size} | Riesgo: ${sig.estimated_risk_usd} | Objetivo: ${sig.estimated_reward_usd}\n"
+                        f"SL: {sig.stop_loss} | TP: {sig.take_profit}\n{msg}"
+                    )
                 else:
                     sig.status = "failed"
                     sig.error_msg = msg
                     self.log_event("error", f"AUTO falló en {sig.symbol}: {msg}")
-                self.signal_history.insert(0, sig.to_dict())
-                self._save_signal_history()
+                    await self._notify(f"⚠️ AUTO falló en {sig.symbol}: {msg}")
+                self._record_signal_history(sig)
             else:
                 self.pending_signals[sig.id] = sig
+                self.store.save_pending_signal(sig.id, sig.to_dict())
                 self.log_event(
                     "signal",
                     f"Nueva señal COPILOTO: {sig.direction} {sig.symbol} (confianza {sig.score}/10). Esperando aprobación.",
+                )
+                await self._notify(
+                    f"🔔 Señal COPILOTO [{sig.id}]: {sig.direction} {sig.symbol} ({sig.score}/10)\n"
+                    f"{sig.summary_es}\nResponde /aprobar {sig.id} o /rechazar {sig.id}"
                 )
 
         return {"ok": True, "scanned": len(new_radar), "new_signals": len(new_signals)}
@@ -348,46 +739,60 @@ class TradingBotRunner:
         if sig is None:
             return {"ok": False, "error": "La señal ya no está pendiente o expiró."}
 
-        open_pos = await asyncio.to_thread(self.bridge.get_open_positions)
+        broker = self.active_broker
+        open_pos = await asyncio.to_thread(broker.get_open_positions)
         can_open, block_reason = self._can_open_in_sector(sig.symbol, sig.sector, open_pos)
         if not can_open:
             return {"ok": False, "error": block_reason}
 
-        ok, ticket, msg = await asyncio.to_thread(self.bridge.execute_signal, sig)
+        max_slip = float(self.config.get("max_slippage_sl_pct", 25.0))
+        ok, ticket, msg = await asyncio.to_thread(broker.execute_signal, sig, max_slip)
         del self.pending_signals[signal_id]
+        self.store.delete_pending_signal(signal_id)
         if ok:
             sig.status = "executed"
             sig.order_ticket = ticket
+            if ticket:
+                self.store.upsert_managed_position(
+                    ticket=ticket,
+                    symbol=sig.symbol,
+                    direction=sig.direction,
+                    entry_price=sig.entry_price,
+                    initial_sl=sig.stop_loss,
+                    initial_tp=sig.take_profit,
+                    initial_r=abs(sig.entry_price - sig.stop_loss),
+                )
             self.log_event("success", f"Aprobaste {sig.direction} {sig.symbol} ({sig.lot_size} lotes) — {msg}")
         else:
             sig.status = "failed"
             sig.error_msg = msg
             self.log_event("error", f"Error ejecutando {sig.symbol}: {msg}")
 
-        self.signal_history.insert(0, sig.to_dict())
-        self._save_signal_history()
+        self._record_signal_history(sig)
         return {"ok": ok, "ticket": ticket, "message": msg}
 
     def reject_signal(self, signal_id: str) -> dict:
         sig = self.pending_signals.pop(signal_id, None)
         if sig is None:
             return {"ok": False, "error": "Señal no encontrada."}
+        self.store.delete_pending_signal(signal_id)
         sig.status = "rejected"
-        self.signal_history.insert(0, sig.to_dict())
-        self._save_signal_history()
+        self._record_signal_history(sig)
         self.log_event("info", f"Rechazaste la señal en {sig.symbol} ({sig.direction}).")
         return {"ok": True}
 
     async def get_full_state(self) -> dict:
-        acc = await asyncio.to_thread(self.bridge.get_account_status)
-        open_pos = await asyncio.to_thread(self.bridge.get_open_positions) if acc.get("connected") else []
-        history = await asyncio.to_thread(self.bridge.get_recent_history, 14) if acc.get("connected") else []
+        broker = self.active_broker
+        acc = await asyncio.to_thread(broker.get_account_status)
+        open_pos = await asyncio.to_thread(broker.get_open_positions) if acc.get("connected") else []
+        history = await asyncio.to_thread(broker.get_recent_history, 14) if acc.get("connected") else []
         watchlist = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
         return {
             "account": acc,
             "bot": {
                 "running": self.running,
                 "mode": self.config.get("mode", "copilot"),
+                "simulation_mode": bool(self.config.get("simulation_mode", False)),
                 "kill_switch_triggered": self.kill_switch_triggered,
                 "kill_switch_reason": self.kill_switch_reason,
                 "last_scan_at": self.last_scan_at,
@@ -398,6 +803,8 @@ class TradingBotRunner:
             "open_positions": open_pos,
             "radar": self.radar,
             "news": self.news.get_dashboard_summary(watchlist),
+            "intel": self.intel.get_summary(watchlist),
+            "latest_report": self.last_report,
             "trade_history": history,
             "signal_history": self.signal_history[:25],
             "activity_log": self.activity_log[:30],

@@ -1,5 +1,7 @@
 {
   "mode": "copilot",
+  "simulation_mode": false,
+  "paper_initial_balance": 500.0,
   "strategy_profile": "m15_pullback_vwap",
   "watchlist": [
     ".USTECHCash",
@@ -18,7 +20,22 @@
   "max_per_sector": 1,
   "scan_interval_sec": 30,
   "signal_expiry_min": 20,
+  "max_slippage_sl_pct": 25.0,
+  "enable_breakeven": false,
+  "breakeven_trigger_r": 1.0,
+  "enable_trailing": false,
+  "trailing_start_r": 1.5,
+  "trailing_distance_r": 0.8,
+  "max_hold_hours": 0.0,
+  "kill_switch_close_positions": true,
+  "use_regime_filter": true,
   "use_news_shield": true,
+  "use_market_intel": true,
   "use_ai_filter": false,
-  "gemini_api_key": ""
+  "ai_fail_mode": "copilot",
+  "gemini_model": "gemini-2.5-flash",
+  "gemini_api_key": "",
+  "telegram_bot_token": "",
+  "telegram_chat_id": "",
+  "mt5_terminal_path": ""
 }
