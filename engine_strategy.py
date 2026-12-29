@@ -176,7 +176,9 @@ def prepare_mtf_features(df_ltf: pd.DataFrame, df_htf: pd.DataFrame) -> pd.DataF
     df["macd_hist"] = macd - macd_sig
 
     htf = df_htf.copy()
-    htf["h_ema20"] = compute_ema(htf["close"], 20).shift(1)
+    htf_ema20 = compute_ema(htf["close"], 20)
+    htf["h_ema20"] = htf_ema20.shift(1)
+    htf["h_ema20_prev"] = htf_ema20.shift(2)
     htf["h_ema50"] = compute_ema(htf["close"], 50).shift(1)
     htf["h_ema200"] = compute_ema(htf["close"], 200).shift(1)
     htf["h_adx"] = compute_adx(htf, 14).shift(1)
@@ -184,7 +186,7 @@ def prepare_mtf_features(df_ltf: pd.DataFrame, df_htf: pd.DataFrame) -> pd.DataF
 
     return pd.merge_asof(
         df.sort_values("time"),
-        htf[["time", "h_ema20", "h_ema50", "h_ema200", "h_adx", "h_close"]].sort_values("time"),
+        htf[["time", "h_ema20", "h_ema20_prev", "h_ema50", "h_ema200", "h_adx", "h_close"]].sort_values("time"),
         on="time",
         direction="backward",
     ).reset_index(drop=True)
@@ -225,6 +227,9 @@ def analyze_symbol_snapshot(
     spread_pct = round((spread_price / ask) * 100.0, 4) if ask > 0 else 0.0
 
     h_e20, h_e50, h_e200 = float(row["h_ema20"]), float(row["h_ema50"]), float(row["h_ema200"])
+    h_e20_prev = float(row.get("h_ema20_prev", np.nan))
+    h_slope_up = True if not np.isfinite(h_e20_prev) else (h_e20 > h_e20_prev)
+    h_slope_dn = True if not np.isfinite(h_e20_prev) else (h_e20 < h_e20_prev)
     h_adx, h_cl = float(row["h_adx"]), float(row["h_close"])
     atr = float(row["atr"])
     rsi = float(row["rsi"])
@@ -292,8 +297,9 @@ def analyze_symbol_snapshot(
 
     # --- SETUPS DE COMPRA ---
     if bull_macro:
-        if "M15_VWAP" in allowed and bull_strong and h_adx >= 22:
-            # Lección validada (PF 2.08 -> 2.40, WR 62.5%): evitar velas gigantes/latigazo (> 2.3 ATR)
+        if "M15_VWAP" in allowed and bull_strong and h_slope_up and h_adx >= 22:
+            # Lecciones validadas IS+OOS (PF 2.08 -> 3.70, WR 70.4%, DD 2.1%):
+            # evitar velas gigantes (> 2.3 ATR) y exigir EMA20 H1 inclinada al alza
             if candle_range <= 2.3 * atr and c > vwap and (l <= vwap + 0.3 * atr or l <= e20) and c > e10 and c > o and macd_h > prev_macd and 46 <= rsi <= 64 and rvol >= 1.1:
                 sc = 7.9
                 reasons = [
@@ -363,7 +369,7 @@ def analyze_symbol_snapshot(
 
     # --- SETUPS DE VENTA (solo Cripto, Índices, Forex y Metales; NO en acciones EE. UU.) ---
     if (not is_stock) and bear_macro:
-        if "M15_VWAP" in allowed and bear_strong and h_adx >= 22:
+        if "M15_VWAP" in allowed and bear_strong and h_slope_dn and h_adx >= 22:
             if candle_range <= 2.3 * atr and c < vwap and (h >= vwap - 0.3 * atr or h >= e20) and c < e10 and c < o and macd_h < prev_macd and 36 <= rsi <= 54 and rvol >= 1.1:
                 sc = 7.9
                 reasons = [

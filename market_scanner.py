@@ -41,6 +41,7 @@ class ScannerCandidate:
     trend_dir: str  # "Alcista" | "Bajista" | "Neutral"
     trigger_reason: str
     promoted: bool = False
+    in_base_watchlist: bool = False
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -279,6 +280,7 @@ class GlobalMarketScanner:
 
         for c in candidates:
             if c.symbol in base_set:
+                c.in_base_watchlist = True
                 continue
             if c.activity_score < min_activity_score:
                 continue

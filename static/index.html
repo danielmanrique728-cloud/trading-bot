@@ -549,6 +549,25 @@
     </div>
   </div>
 
+  <!-- AUTO TRADE LEARNING JOURNAL -->
+  <div class="section">
+    <div class="section-header">
+      <h2>
+        Diario de Aprendizaje Automático (Estudio Post-Operación)
+        <span id="journal-count-badge" class="badge blue" style="margin-left:8px;">0 estudiadas</span>
+        <span id="journal-wl-badge" class="badge green" style="margin-left:6px;">0+ / 0-</span>
+      </h2>
+      <div style="display:flex; align-items:center; gap:10px;">
+        <span class="hint" id="journal-mfe-hint">Analiza automáticamente cada cierre (positivo o negativo)</span>
+        <button id="btn-journal-sync" class="btn btn-sm" onclick="syncJournalNow()">Estudiar Cerradas Ahora</button>
+      </div>
+    </div>
+    <div id="journal-patterns-bar" style="display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:14px;"></div>
+    <div id="journal-list" style="display:grid; gap:12px;">
+      <div class="empty">Cada vez que se cierre una operación (ganadora o perdedora), aquí aparecerá el estudio automático de por qué entró el bot, qué ocurrió (MFE/MAE, volumen, régimen) y la lección aprendida.</div>
+    </div>
+  </div>
+
   <!-- TRADE HISTORY -->
   <div class="section">
     <div class="section-header">
@@ -822,7 +841,9 @@ function renderState(st) {
       const secLbl = c.sector === 'crypto' ? 'Cripto' : c.sector === 'index' ? 'Índice' : c.sector === 'stock' ? 'Acción' : c.sector === 'forex' ? 'Forex' : c.sector === 'metal' ? 'Oro' : c.sector;
       const stBadge = c.promoted
         ? `<span class="badge green">🔥 En Radar 2 (Auto)</span>`
-        : `<span class="badge blue">📌 Observado</span>`;
+        : c.in_base_watchlist
+          ? `<span class="badge blue">✅ Fijo en Radar 2</span>`
+          : `<span class="badge amber">👀 En espera</span>`;
       return `
         <tr>
           <td><b>${c.symbol}</b></td>
@@ -958,6 +979,79 @@ function renderState(st) {
     ? logs.map(l => `<div class="log-item"><span class="log-time">${l.time}</span><span class="log-${l.level}">${l.message}</span></div>`).join('')
     : `<div class="empty">Sin eventos aún.</div>`;
 
+  // Auto Trade Learning Journal
+  const jrn = st.trade_journal || {};
+  const jSum = jrn.summary || {};
+  const jEntries = jrn.entries || [];
+  document.getElementById('journal-count-badge').textContent = `${jSum.total_studied || 0} estudiadas`;
+  const wlBadge = document.getElementById('journal-wl-badge');
+  wlBadge.textContent = `${jSum.wins || 0} positivas · ${jSum.losses || 0} negativas`;
+  wlBadge.className = `badge ${(jSum.wins || 0) >= (jSum.losses || 0) ? 'green' : 'amber'}`;
+  if (jSum.total_studied > 0) {
+    document.getElementById('journal-mfe-hint').textContent =
+      `MFE prom: ${jSum.avg_mfe_r >= 0 ? '+' : ''}${jSum.avg_mfe_r}R · MAE prom: ${jSum.avg_mae_r}R · Guardado en reports/trade_journal.md`;
+  }
+
+  const patBar = document.getElementById('journal-patterns-bar');
+  const topW = jSum.top_win_patterns || [];
+  const topL = jSum.top_loss_patterns || [];
+  if (jSum.total_studied > 0) {
+    patBar.innerHTML = `
+      <div style="background:rgba(16,185,129,0.08);border:1px solid rgba(16,185,129,0.22);border-radius:10px;padding:10px 12px;">
+        <div style="font-size:0.75rem;font-weight:700;color:#34d399;text-transform:uppercase;margin-bottom:6px;">Patrones en Operaciones Positivas</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          ${topW.length ? topW.map(p => `<span class="badge green">${p.label} (${p.count})</span>`).join('') : '<span class="hint">Aún sin operaciones positivas registradas.</span>'}
+        </div>
+      </div>
+      <div style="background:rgba(239,68,68,0.08);border:1px solid rgba(239,68,68,0.22);border-radius:10px;padding:10px 12px;">
+        <div style="font-size:0.75rem;font-weight:700;color:#f87171;text-transform:uppercase;margin-bottom:6px;">Patrones Recurrentes en Fallos</div>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;">
+          ${topL.length ? topL.map(p => `<span class="badge red">${p.label} (${p.count})</span>`).join('') : '<span class="hint">Sin patrones de fallo registrados.</span>'}
+        </div>
+      </div>
+    `;
+  } else {
+    patBar.innerHTML = '';
+  }
+
+  const jList = document.getElementById('journal-list');
+  if (!jEntries.length) {
+    jList.innerHTML = `<div class="empty">Cada vez que se cierre una operación (ganadora o perdedora), aquí aparecerá el estudio automático de por qué entró el bot, qué ocurrió y la lección aprendida.</div>`;
+  } else {
+    jList.innerHTML = jEntries.slice(0, 12).map(e => {
+      const isWin = e.outcome === 'WIN';
+      const isLoss = e.outcome === 'LOSS';
+      const outBadge = isWin
+        ? `<span class="badge green">✅ POSITIVA (${e.pnl_usd >= 0 ? '+' : ''}$${Number(e.pnl_usd).toFixed(2)})</span>`
+        : isLoss
+          ? `<span class="badge red">❌ NEGATIVA ($${Number(e.pnl_usd).toFixed(2)})</span>`
+          : `<span class="badge blue">➖ NEUTRA ($${Number(e.pnl_usd).toFixed(2)})</span>`;
+      const tagsHtml = (e.tag_labels_es || []).map(t => `<span class="badge ${isWin ? 'green' : 'amber'}" style="font-size:0.7rem;padding:2px 7px;">${t}</span>`).join(' ');
+      const mfeTxt = e.mfe_r != null ? `${e.mfe_r >= 0 ? '+' : ''}${e.mfe_r}R` : '—';
+      const maeTxt = e.mae_r != null ? `${e.mae_r}R` : '—';
+      const erTxt = e.entry_er != null ? e.entry_er : '—';
+      return `
+        <div class="sig-card" style="padding:14px;">
+          <div class="sig-top" style="margin-bottom:8px;">
+            <div class="sig-title">
+              #${e.position_id} · ${e.symbol}
+              <span class="badge ${e.direction === 'BUY' ? 'green' : 'red'}" style="margin-left:6px;">${e.direction === 'BUY' ? 'COMPRA' : 'VENTA'}</span>
+              ${outBadge}
+            </div>
+            <span class="hint">${e.closed_at || ''} · ${e.exit_reason || ''}</span>
+          </div>
+          <div style="font-size:0.8rem;color:var(--muted);margin-bottom:8px;">
+            Entrada: <b>${e.entry_price}</b> → Cierre: <b>${e.close_price}</b> · MFE: <b class="pos">${mfeTxt}</b> · MAE: <b class="neg">${maeTxt}</b> · ER entrada: <b>${erTxt}</b> · Régimen: <b>${e.entry_regime || '—'}</b>
+          </div>
+          <div style="font-size:0.83rem;margin-bottom:6px;"><b>Por qué entró:</b> ${e.decision_summary_es || '—'}</div>
+          <div style="font-size:0.83rem;margin-bottom:6px;"><b>Qué pasó:</b> ${e.what_happened_es || '—'}</div>
+          <div style="font-size:0.83rem;margin-bottom:8px;color:${isWin ? '#34d399' : '#fbbf24'};"><b>Lección aprendida:</b> ${e.lesson_es || '—'}</div>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;">${tagsHtml}</div>
+        </div>
+      `;
+    }).join('');
+  }
+
   // History
   const histBody = document.getElementById('history-body');
   const hist = st.trade_history || [];
@@ -1089,6 +1183,18 @@ async function resetPaperAccount(amount) {
   await api('/api/paper/reset', 'POST', { initial_balance: amount });
   showToast(`Simulador reiniciado con $${amount}.`);
   refresh();
+}
+
+async function syncJournalNow() {
+  const btn = document.getElementById('btn-journal-sync');
+  btn.disabled = true; btn.textContent = 'Estudiando...';
+  try {
+    const res = await api('/api/journal/sync', 'POST');
+    showToast(`Diario actualizado: ${res.newly_studied || 0} operación(es) nueva(s) estudiada(s).`);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Estudiar Cerradas Ahora';
+    refresh();
+  }
 }
 
 async function generateDailyReport() {

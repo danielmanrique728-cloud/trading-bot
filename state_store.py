@@ -81,6 +81,19 @@ class StateStore:
                     message TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS trade_journal (
+                    position_id INTEGER PRIMARY KEY,
+                    symbol TEXT NOT NULL,
+                    direction TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    outcome TEXT,
+                    pnl_usd REAL,
+                    payload TEXT NOT NULL,
+                    opened_at TEXT NOT NULL,
+                    closed_at TEXT,
+                    updated_at TEXT NOT NULL
+                );
                 """
             )
 
@@ -270,3 +283,85 @@ class StateStore:
                 (limit,),
             ).fetchall()
             return [{"time": r["time_str"], "level": r["level"], "message": r["message"]} for r in rows]
+
+    # --- Diario de Aprendizaje Automático (Post-Trade Journal) ---
+    def upsert_trade_journal(
+        self,
+        position_id: int,
+        symbol: str,
+        direction: str,
+        status: str,
+        payload: dict[str, Any],
+        outcome: Optional[str] = None,
+        pnl_usd: Optional[float] = None,
+        opened_at: Optional[str] = None,
+        closed_at: Optional[str] = None,
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock, self._connect() as conn:
+            existing = conn.execute(
+                "SELECT opened_at, closed_at FROM trade_journal WHERE position_id = ?",
+                (int(position_id),),
+            ).fetchone()
+            open_ts = opened_at or (existing["opened_at"] if existing else now)
+            close_ts = closed_at or (existing["closed_at"] if existing else None)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO trade_journal (
+                    position_id, symbol, direction, status, outcome, pnl_usd,
+                    payload, opened_at, closed_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(position_id),
+                    str(symbol),
+                    str(direction),
+                    str(status),
+                    outcome,
+                    pnl_usd,
+                    json.dumps(payload, ensure_ascii=False),
+                    open_ts,
+                    close_ts,
+                    now,
+                ),
+            )
+
+    def get_trade_journal_entry(self, position_id: int) -> Optional[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM trade_journal WHERE position_id = ?",
+                (int(position_id),),
+            ).fetchone()
+            if not row:
+                return None
+            try:
+                return json.loads(row["payload"])
+            except Exception:
+                return None
+
+    def get_studied_position_ids(self) -> set[int]:
+        with self._lock, self._connect() as conn:
+            rows = conn.execute(
+                "SELECT position_id FROM trade_journal WHERE status = 'studied'"
+            ).fetchall()
+            return {int(r["position_id"]) for r in rows}
+
+    def load_trade_journal(self, limit: int = 50, only_studied: bool = False) -> list[dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            if only_studied:
+                rows = conn.execute(
+                    "SELECT payload FROM trade_journal WHERE status = 'studied' ORDER BY COALESCE(closed_at, updated_at) DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload FROM trade_journal ORDER BY COALESCE(closed_at, updated_at) DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            out = []
+            for r in rows:
+                try:
+                    out.append(json.loads(r["payload"]))
+                except Exception:
+                    continue
+            return out

@@ -226,18 +226,36 @@ class MT5Bridge:
             deals = mt5.history_deals_get(now - timedelta(days=days), now + timedelta(days=1))
             if not deals:
                 return []
+            # Mapear deals de apertura por position_id para conocer precio y hora exacta de entrada
+            entry_by_pos: dict[int, dict] = {}
+            deal_entry_in = getattr(mt5, "DEAL_ENTRY_IN", 0)
+            for d in deals:
+                if getattr(d, "entry", -1) == deal_entry_in and getattr(d, "position_id", 0):
+                    entry_by_pos[int(d.position_id)] = {
+                        "price_open": float(d.price),
+                        "open_time_ts": int(d.time),
+                        "open_comment": d.comment,
+                    }
+
             out = []
             for d in reversed(deals):
                 if d.entry not in (mt5.DEAL_ENTRY_OUT, mt5.DEAL_ENTRY_OUT_BY):
                     continue
+                pos_id = int(getattr(d, "position_id", 0) or d.ticket)
+                ent = entry_by_pos.get(pos_id, {})
                 out.append({
                     "ticket": int(d.ticket),
+                    "position_id": pos_id,
                     "symbol": d.symbol,
                     "direction": "SELL" if d.type == mt5.DEAL_TYPE_BUY else "BUY",
                     "volume": round(float(d.volume), 4),
                     "price": float(d.price),
+                    "price_open": ent.get("price_open"),
+                    "open_time_ts": ent.get("open_time_ts"),
+                    "close_time_ts": int(d.time),
                     "profit": round(float(d.profit + d.swap + d.commission), 2),
                     "comment": d.comment,
+                    "open_comment": ent.get("open_comment", ""),
                     "time": datetime.fromtimestamp(d.time, tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
                 })
                 if len(out) >= 40:

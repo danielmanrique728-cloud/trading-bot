@@ -37,6 +37,12 @@ from notifier import TelegramNotifier
 from paper_broker import PaperBroker
 from regime_detector import detect_market_regime
 from state_store import StateStore
+from trade_journal import (
+    append_journal_markdown,
+    build_entry_context,
+    study_closed_trade,
+    summarize_journal_patterns,
+)
 
 BASE_DIR = Path(__file__).parent
 CONFIG_FILE = BASE_DIR / "config.json"
@@ -118,6 +124,7 @@ class TradingBotRunner:
         self._last_auto_report_date: Optional[str] = None
         self.radar: list[dict] = []
         self.pending_signals: dict[str, LiveSignal] = self._load_pending_signals()
+        self._entry_snapshots: dict[str, dict] = {}
         self.signal_history: list[dict] = self.store.load_signal_history(100)
         self.activity_log: list[dict] = self.store.load_activity(80)
         self._task: Optional[asyncio.Task] = None
@@ -568,6 +575,99 @@ class TradingBotRunner:
         )
         return summary
 
+    async def sync_trade_journal(self, days: int = 14) -> dict:
+        """
+        Revisa todas las operaciones cerradas recientes (positivas y negativas) y estudia
+        automáticamente cualquier operación que aún no tenga análisis forense en el diario.
+        """
+        brokers_to_check = [self.active_broker]
+        if self.config.get("simulation_mode", False) and self.bridge is not self.active_broker:
+            brokers_to_check.append(self.bridge)
+
+        studied_ids = self.store.get_studied_position_ids()
+
+        profile_key = str(self.config.get("strategy_profile", "squeeze_brk20"))
+        profile = STRATEGY_PROFILES.get(profile_key, STRATEGY_PROFILES["squeeze_brk20"])
+        ltf_tf = profile["ltf"]
+        htf_tf = profile["htf"]
+        base_wl = list(self.config.get("watchlist", DEFAULT_WATCHLIST))
+
+        # Mapa auxiliar de historial de señales por ticket para reconstruir contexto histórico
+        sig_by_ticket: dict[int, dict] = {}
+        for s in self.store.load_signal_history(300):
+            tk = s.get("order_ticket")
+            if tk:
+                sig_by_ticket[int(tk)] = s
+
+        newly_studied: list[dict] = []
+        for broker in brokers_to_check:
+            try:
+                history = await asyncio.to_thread(broker.get_recent_history, days)
+            except Exception:
+                history = []
+            if not isinstance(history, list):
+                continue
+            for tr in history:
+                pos_id = int(tr.get("position_id") or tr.get("ticket") or 0)
+                if pos_id <= 0 or pos_id in studied_ids:
+                    continue
+
+                entry_ctx = self.store.get_trade_journal_entry(pos_id)
+                if not entry_ctx:
+                    entry_ctx = sig_by_ticket.get(pos_id)
+
+                try:
+                    study = await asyncio.to_thread(
+                        study_closed_trade,
+                        tr,
+                        entry_ctx,
+                        broker,
+                        ltf_tf,
+                        htf_tf,
+                        base_wl,
+                    )
+                except Exception as exc:
+                    self.log_event("warn", f"No se pudo estudiar la operación #{pos_id} ({tr.get('symbol')}): {exc}")
+                    continue
+
+                self.store.upsert_trade_journal(
+                    position_id=pos_id,
+                    symbol=study["symbol"],
+                    direction=study["direction"],
+                    status="studied",
+                    payload=study,
+                    outcome=study["outcome"],
+                    pnl_usd=study["pnl_usd"],
+                    opened_at=study.get("opened_at"),
+                    closed_at=study.get("closed_at"),
+                )
+                try:
+                    await asyncio.to_thread(append_journal_markdown, self.reports_dir, study)
+                except Exception:
+                    pass
+
+                studied_ids.add(pos_id)
+                newly_studied.append(study)
+                icon = "✅" if study["outcome"] == "WIN" else ("❌" if study["outcome"] == "LOSS" else "➖")
+                lvl = "success" if study["outcome"] == "WIN" else ("warn" if study["outcome"] == "LOSS" else "info")
+                self.log_event(
+                    lvl,
+                    f"Estudio automático #{pos_id} {study['symbol']} ({study['pnl_usd']:+.2f}$): {study['lesson_es']}",
+                )
+                await self._notify(
+                    f"{icon} ESTUDIO POST-OPERACIÓN #{pos_id} ({study['direction']} {study['symbol']} · ${study['pnl_usd']:+.2f})\n"
+                    f"• Qué pasó: {study['what_happened_es']}\n"
+                    f"• Lección: {study['lesson_es']}",
+                    dedupe_key=f"study_{pos_id}",
+                )
+
+        entries = self.store.load_trade_journal(limit=40, only_studied=True)
+        return {
+            "newly_studied": len(newly_studied),
+            "entries": entries,
+            "summary": summarize_journal_patterns(entries),
+        }
+
     async def scan_once(self) -> dict:
         self._expire_old_signals()
         self._write_heartbeat()
@@ -609,6 +709,12 @@ class TradingBotRunner:
             await self.manage_open_positions(open_positions)
             open_positions = await asyncio.to_thread(broker.get_open_positions)
 
+        # Estudiar automáticamente cualquier operación recién cerrada (positiva o negativa)
+        try:
+            await self.sync_trade_journal(days=14)
+        except Exception as exc:
+            self.log_event("warn", f"Error sincronizando diario de aprendizaje: {exc}")
+
         balance = float(acc["balance"])
         base_risk_pct = float(self.config.get("risk_pct", 1.0))
         use_regime = bool(self.config.get("use_regime_filter", True))
@@ -636,10 +742,12 @@ class TradingBotRunner:
             # Evaluación de régimen de mercado
             eff_risk = base_risk_pct
             regime_info = None
-            if use_regime and len(df_ltf) >= 210:
+            feat = None
+            if len(df_ltf) >= 210:
                 feat = prepare_mtf_features(df_ltf, df_htf)
-                regime_info = detect_market_regime(feat)
-                eff_risk = round(base_risk_pct * regime_info.risk_multiplier, 3)
+                if use_regime:
+                    regime_info = detect_market_regime(feat)
+                    eff_risk = round(base_risk_pct * regime_info.risk_multiplier, 3)
 
             radar_item, sig = analyze_symbol_snapshot(
                 symbol=sym,
@@ -705,6 +813,9 @@ class TradingBotRunner:
                 if not can_open:
                     self.log_event("info", f"Señal en {sig.symbol} omitida: {block_reason}")
                     continue
+                self._entry_snapshots[sig.id] = build_entry_context(
+                    sig, feat=feat, regime_info=regime_info, auto_discovered=(sig.symbol in promoted_set)
+                )
                 new_signals.append(sig)
 
         self.radar = new_radar
@@ -769,6 +880,15 @@ class TradingBotRunner:
                             initial_tp=sig.take_profit,
                             initial_r=abs(sig.entry_price - sig.stop_loss),
                         )
+                        snap = self._entry_snapshots.pop(sig.id, None) or build_entry_context(sig)
+                        snap["position_id"] = ticket
+                        self.store.upsert_trade_journal(
+                            position_id=ticket,
+                            symbol=sig.symbol,
+                            direction=sig.direction,
+                            status="open",
+                            payload=snap,
+                        )
                     self.log_event("success", f"AUTO ejecutó {sig.direction} {sig.symbol} ({sig.lot_size} lotes) — {msg}")
                     await self._notify(
                         f"🤖 AUTO ejecutó {sig.direction} {sig.symbol}\n"
@@ -823,6 +943,15 @@ class TradingBotRunner:
                     initial_tp=sig.take_profit,
                     initial_r=abs(sig.entry_price - sig.stop_loss),
                 )
+                snap = self._entry_snapshots.pop(sig.id, None) or build_entry_context(sig)
+                snap["position_id"] = ticket
+                self.store.upsert_trade_journal(
+                    position_id=ticket,
+                    symbol=sig.symbol,
+                    direction=sig.direction,
+                    status="open",
+                    payload=snap,
+                )
             self.log_event("success", f"Aprobaste {sig.direction} {sig.symbol} ({sig.lot_size} lotes) — {msg}")
         else:
             sig.status = "failed"
@@ -848,6 +977,7 @@ class TradingBotRunner:
         open_pos = await asyncio.to_thread(broker.get_open_positions) if acc.get("connected") else []
         history = await asyncio.to_thread(broker.get_recent_history, 14) if acc.get("connected") else []
         watchlist = self.effective_watchlist()
+        journal_entries = self.store.load_trade_journal(limit=30, only_studied=True)
         return {
             "account": acc,
             "bot": {
@@ -867,6 +997,10 @@ class TradingBotRunner:
             "news": self.news.get_dashboard_summary(watchlist),
             "intel": self.intel.get_summary(watchlist),
             "latest_report": self.last_report,
+            "trade_journal": {
+                "entries": journal_entries,
+                "summary": summarize_journal_patterns(journal_entries),
+            },
             "trade_history": history,
             "signal_history": self.signal_history[:25],
             "activity_log": self.activity_log[:30],

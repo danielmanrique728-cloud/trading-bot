@@ -110,17 +110,26 @@ def detect_market_regime(feat: pd.DataFrame) -> RegimeAssessment:
         )
 
     # 2. Compresión de volatilidad (Squeeze)
+    # Lección validada IS+OOS (PF OOS 2.40 -> 3.70, DD 3.9% -> 2.1%):
+    # En compresión solo se permiten pullbacks tendenciales si hay dirección mínima real (ER >= 0.12).
+    # Si ER < 0.12 (rango lateral muerto / ruido puro), solo se permiten rupturas Squeeze.
     if was_sq and atr_ratio <= 0.95:
+        allow_trend_in_comp = bool(er >= 0.12)
+        note_comp = (
+            f"Volatilidad comprimida con dirección sana (ER={er:.2f}): entorno óptimo para rupturas o pullbacks."
+            if allow_trend_in_comp
+            else f"Compresión lateral sin dirección (ER={er:.2f} < 0.12): pullbacks tendenciales bloqueados, solo rupturas Squeeze."
+        )
         return RegimeAssessment(
             regime="COMPRESSION",
-            label_es="Compresión (Squeeze)",
+            label_es="Compresión (Squeeze)" if allow_trend_in_comp else "Compresión Lateral (Sin Dirección)",
             adx=round(adx, 1),
             atr_ratio=atr_ratio,
             efficiency_ratio=er,
             risk_multiplier=1.0,
-            allow_trend_setups=True,
+            allow_trend_setups=allow_trend_in_comp,
             allow_squeeze_setups=True,
-            note_es="Volatilidad comprimida: entorno ideal para rupturas limpias.",
+            note_es=note_comp,
         )
 
     # 3. Tendencia saludable

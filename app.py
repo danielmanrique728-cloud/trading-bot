@@ -176,6 +176,19 @@ async def latest_report():
     return {"ok": True, "report": runner.last_report}
 
 
+@app.get("/api/journal")
+async def get_journal():
+    entries = runner.store.load_trade_journal(limit=40, only_studied=True)
+    from trade_journal import summarize_journal_patterns
+    return {"ok": True, "entries": entries, "summary": summarize_journal_patterns(entries)}
+
+
+@app.post("/api/journal/sync")
+async def sync_journal():
+    res = await runner.sync_trade_journal(days=14)
+    return {"ok": True, **res}
+
+
 @app.post("/api/paper/reset")
 async def reset_paper(payload: PaperResetPayload):
     runner.paper_broker.reset_account(payload.initial_balance)

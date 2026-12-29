@@ -248,6 +248,108 @@ class TestAuditFixesAndIntegration(unittest.TestCase):
         self.assertIsNone(sig)
         self.assertIn("apertura", radar["status"].lower())
 
+    def test_compression_dead_chop_blocks_trend_setup(self):
+        """Caso real .JP225Cash: compresión lateral con ER < 0.12 NO debe permitir pullbacks tendenciales."""
+        from regime_detector import detect_market_regime
+
+        n = 120
+        # Oscilación lateral pura en las últimas 25 velas -> Kaufman ER ~ 0.0
+        osc = np.array([60650.0 + (20.0 if i % 2 == 0 else -20.0) for i in range(n)])
+        feat = pd.DataFrame({
+            "close": osc,
+            "atr": np.full(n, 85.0),
+            "h_adx": np.full(n, 24.5),
+            "h_ema20": np.full(n, 60600.0),
+            "h_ema50": np.full(n, 60500.0),
+            "h_close": np.full(n, 60700.0),
+            "was_squeeze": np.full(n, True),
+        })
+        # Hacer que atr_ratio <= 0.95 en la penúltima vela
+        feat.loc[feat.index[-2], "atr"] = 80.0
+        reg = detect_market_regime(feat)
+        self.assertEqual(reg.regime, "COMPRESSION")
+        self.assertLess(reg.efficiency_ratio, 0.12)
+        self.assertFalse(reg.allow_trend_setups)
+        self.assertTrue(reg.allow_squeeze_setups)
+
+    def test_auto_post_trade_journal_studies_wins_and_losses(self):
+        """El diario automático debe estudiar operaciones positivas y negativas, guardar en SQLite y generar Markdown."""
+        import asyncio
+        from bot_runner import TradingBotRunner
+
+        n = 260
+        times_m15 = pd.date_range("2026-12-27 00:00", periods=n, freq="15min")
+        close = np.linspace(100.0, 112.0, n)
+        df_m15 = pd.DataFrame({
+            "time": times_m15,
+            "open": close - 0.1,
+            "high": close + 0.4,
+            "low": close - 0.3,
+            "close": close,
+            "tick_volume": np.full(n, 200.0),
+        })
+        df_h1 = pd.DataFrame({
+            "time": pd.date_range("2026-12-18 00:00", periods=260, freq="1h"),
+            "open": np.linspace(90.0, 111.5, 260),
+            "high": np.linspace(90.5, 112.5, 260),
+            "low": np.linspace(89.5, 111.0, 260),
+            "close": np.linspace(90.2, 112.0, 260),
+            "tick_volume": np.full(260, 1000.0),
+        })
+
+        fake_broker = MagicMock()
+        fake_broker.fetch_candles.side_effect = lambda sym, tf, count=360: df_m15 if tf == "M15" else df_h1
+        fake_broker.get_recent_history.return_value = [
+            {
+                "ticket": 9001, "position_id": 7001, "symbol": "BTCUSD", "direction": "BUY",
+                "volume": 0.01, "price_open": 108.0, "price": 111.5, "profit": 7.50,
+                "comment": "[tp 111.5]", "open_time_ts": int(times_m15[-10].timestamp()),
+                "close_time_ts": int(times_m15[-2].timestamp()), "time": "2026-12-29 15:00 UTC",
+            },
+            {
+                "ticket": 9002, "position_id": 7002, "symbol": ".JP225Cash", "direction": "BUY",
+                "volume": 0.04, "price_open": 110.0, "price": 108.0, "profit": -4.84,
+                "comment": "[sl 108.0]", "open_time_ts": int(times_m15[-15].timestamp()),
+                "close_time_ts": int(times_m15[-5].timestamp()), "time": "2026-12-29 14:00 UTC",
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_p = Path(tmp)
+            runner = TradingBotRunner(
+                fake_broker,
+                db_path=tmp_p / "state.db",
+                paper_db_path=tmp_p / "paper.db",
+                reports_dir=tmp_p / "reports",
+                config_path=tmp_p / "cfg.json",
+            )
+            runner.config["simulation_mode"] = False
+            runner.config["strategy_profile"] = "m15_pullback_vwap"
+            runner.store.upsert_trade_journal(
+                position_id=7002,
+                symbol=".JP225Cash",
+                direction="BUY",
+                status="open",
+                payload={
+                    "symbol": ".JP225Cash", "direction": "BUY", "setup_name": "Pullback + VWAP M15",
+                    "score": 8.5, "entry_price": 110.0, "stop_loss": 108.0, "take_profit": 113.0,
+                    "estimated_risk_usd": 4.80, "regime_er": 0.052, "regime_label": "Compresión (Squeeze)",
+                    "auto_discovered": True, "reasons_es": ["Tendencia H1 alcista"],
+                },
+            )
+            res = asyncio.run(runner.sync_trade_journal(days=14))
+            self.assertEqual(res["newly_studied"], 2)
+            self.assertEqual(res["summary"]["total_studied"], 2)
+            self.assertEqual(res["summary"]["wins"], 1)
+            self.assertEqual(res["summary"]["losses"], 1)
+            # La segunda ejecución es idempotente (no re-estudia las ya analizadas)
+            res2 = asyncio.run(runner.sync_trade_journal(days=14))
+            self.assertEqual(res2["newly_studied"], 0)
+            # Verificar que se detectó ER < 0.12 en la pérdida y se generó trade_journal.md
+            jp = next(e for e in res["entries"] if e["position_id"] == 7002)
+            self.assertIn("low_efficiency_chop", jp["tags"])
+            self.assertTrue((tmp_p / "reports" / "trade_journal.md").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
