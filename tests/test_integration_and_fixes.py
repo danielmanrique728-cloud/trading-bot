@@ -24,7 +24,7 @@ if str(ROOT) not in sys.path:
 
 from bot_runner import TradingBotRunner
 from daily_reporter import generate_daily_report
-from engine_strategy import LiveSignal
+from engine_strategy import LiveSignal, analyze_symbol_snapshot
 from excel_tracker import build_excel_tracker
 from market_scanner import GlobalMarketScanner, score_universe_symbol
 import mt5_bridge
@@ -214,6 +214,39 @@ class TestAuditFixesAndIntegration(unittest.TestCase):
         self.assertEqual(res["rejected_spread"], 1)
         self.assertIn("NVDA", res["promoted_symbols"])
         self.assertNotIn("ADAUSD", res["promoted_symbols"])
+
+    def test_amzn_opening_whipsaw_trap_is_now_blocked(self):
+        # Reproduce el fallo real de AMZN (16:30 primera vela apertura NY, rango 2.86 ATR, Ask +0.30 sobre cierre)
+        n = 260
+        times_m15 = pd.date_range("2026-12-24 17:00", periods=n, freq="15min")
+        # Forzar últimas velas al horario exacto de apertura 16:30
+        times_list = list(times_m15[:-2]) + [pd.Timestamp("2026-12-29 16:30:00"), pd.Timestamp("2026-12-29 16:45:00")]
+        close = np.linspace(265.0, 274.0, n)
+        open_p = close - 0.1
+        high = close + 0.25
+        low = open_p - 0.25
+        # Inyectar vela gigante de apertura en -2 (rango = 1.71 >> 2.3 * ATR)
+        open_p[-2], high[-2], low[-2], close[-2] = 272.98, 274.55, 272.84, 274.06
+        df_m15 = pd.DataFrame({
+            "time": pd.to_datetime(times_list), "open": open_p, "high": high,
+            "low": low, "close": close, "tick_volume": np.full(n, 150.0),
+        })
+        df_h1 = pd.DataFrame({
+            "time": pd.date_range("2026-12-10 00:00", periods=260, freq="1h"),
+            "open": np.linspace(255.0, 273.5, 260),
+            "high": np.linspace(255.5, 274.5, 260),
+            "low": np.linspace(254.5, 273.0, 260),
+            "close": np.linspace(255.2, 274.0, 260),
+            "tick_volume": np.full(260, 1000.0),
+        })
+        spec = {
+            "name": "AMZN", "path": "Stocks\\US\\AMZN", "digits": 2, "point": 0.01,
+            "tick_size": 0.01, "tick_value": 1.0, "volume_min": 0.01, "volume_step": 0.01,
+            "volume_max": 100.0, "margin_min_lot_usd": 13.7, "ask": 274.36, "bid": 274.26,
+        }
+        radar, sig = analyze_symbol_snapshot("AMZN", df_m15, df_h1, spec, 500.0, 1.0, "m15_pullback_vwap", "2026-12-29T14:45:26+00:00")
+        self.assertIsNone(sig)
+        self.assertIn("apertura", radar["status"].lower())
 
 
 if __name__ == "__main__":

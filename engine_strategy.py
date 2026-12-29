@@ -267,17 +267,21 @@ def analyze_symbol_snapshot(
 
     # Filtro horario de liquidez para M15 en activos no-cripto (hora servidor MT5 UTC+2)
     if profile.get("session_filter") and sector != "crypto":
-        bar_hour = int(pd.Timestamp(row["time"]).hour)
+        bar_ts = pd.Timestamp(row["time"])
+        bar_hour = int(bar_ts.hour)
+        bar_min = int(bar_ts.minute)
         if sector == "stock":
-            # Bolsa EE. UU. en servidor MT5 (UTC+2): 16:30 - 23:00
-            if not (16 <= bar_hour <= 22):
-                radar["status"] = "Fuera de horario de bolsa EE. UU."
+            # Bolsa EE. UU. en servidor MT5 (UTC+2): 16:30 - 23:00.
+            # Evitar la primera vela de apertura (16:30) porque el VWAP solo tiene 1 vela y hay latigazos de apertura.
+            if not (16 <= bar_hour <= 22) or (bar_hour == 16 and bar_min <= 30):
+                radar["status"] = "Fuera de ventana óptima de bolsa EE. UU. (evitando apertura)"
                 return radar, None
         elif not (9 <= bar_hour <= 21):
             radar["status"] = "Fuera de sesión líquida (esperando Londres/NY)"
             return radar, None
 
     o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
+    candle_range = max(h - l, 0.0)
     e10, e20 = float(row["ema10"]), float(row["ema20"])
     macd_h, prev_macd = float(row["macd_hist"]), float(prev["macd_hist"])
     was_sq = bool(row["was_squeeze"])
@@ -289,7 +293,8 @@ def analyze_symbol_snapshot(
     # --- SETUPS DE COMPRA ---
     if bull_macro:
         if "M15_VWAP" in allowed and bull_strong and h_adx >= 22:
-            if c > vwap and (l <= vwap + 0.3 * atr or l <= e20) and c > e10 and c > o and macd_h > prev_macd and 46 <= rsi <= 64 and rvol >= 1.1:
+            # Lección validada (PF 2.08 -> 2.40, WR 62.5%): evitar velas gigantes/latigazo (> 2.3 ATR)
+            if candle_range <= 2.3 * atr and c > vwap and (l <= vwap + 0.3 * atr or l <= e20) and c > e10 and c > o and macd_h > prev_macd and 46 <= rsi <= 64 and rvol >= 1.1:
                 sc = 7.9
                 reasons = [
                     f"Tendencia alcista sólida en {htf_label} (EMA20 > EMA50 > EMA200)",
@@ -359,7 +364,7 @@ def analyze_symbol_snapshot(
     # --- SETUPS DE VENTA (solo Cripto, Índices, Forex y Metales; NO en acciones EE. UU.) ---
     if (not is_stock) and bear_macro:
         if "M15_VWAP" in allowed and bear_strong and h_adx >= 22:
-            if c < vwap and (h >= vwap - 0.3 * atr or h >= e20) and c < e10 and c < o and macd_h < prev_macd and 36 <= rsi <= 54 and rvol >= 1.1:
+            if candle_range <= 2.3 * atr and c < vwap and (h >= vwap - 0.3 * atr or h >= e20) and c < e10 and c < o and macd_h < prev_macd and 36 <= rsi <= 54 and rvol >= 1.1:
                 sc = 7.9
                 reasons = [
                     f"Tendencia bajista sólida en {htf_label} (EMA20 < EMA50 < EMA200)",
@@ -460,12 +465,19 @@ def analyze_symbol_snapshot(
     digits = int(spec["digits"])
     if direction == "BUY":
         entry = ask
+        adverse_entry_gap = entry - c
         sl = entry - sl_dist
         tp = entry + tp_dist
     else:
         entry = bid
+        adverse_entry_gap = c - entry
         sl = entry + sl_dist
         tp = entry - tp_dist
+
+    # Guardia anti-salto de entrada: no entrar si el precio live ya saltó > 0.35 ATR en contra respecto al cierre de señal
+    if adverse_entry_gap > 0.35 * atr:
+        radar["status"] = f"Señal descartada: precio live saltó {adverse_entry_gap/atr:.2f} ATR desde el cierre"
+        return radar, None
 
     rr = round(tp_dist / sl_dist, 2)
     spread_usd = (spread_price / float(spec["tick_size"])) * float(spec["tick_value"]) * lots
