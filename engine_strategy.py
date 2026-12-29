@@ -265,10 +265,15 @@ def analyze_symbol_snapshot(
         radar["status"] = "Mercado cerrado / sin cotización"
         return radar, None
 
-    # Filtro horario de liquidez para M15 en activos no-cripto
+    # Filtro horario de liquidez para M15 en activos no-cripto (hora servidor MT5 UTC+2)
     if profile.get("session_filter") and sector != "crypto":
         bar_hour = int(pd.Timestamp(row["time"]).hour)
-        if not (9 <= bar_hour <= 20):
+        if sector == "stock":
+            # Bolsa EE. UU. en servidor MT5 (UTC+2): 16:30 - 23:00
+            if not (16 <= bar_hour <= 22):
+                radar["status"] = "Fuera de horario de bolsa EE. UU."
+                return radar, None
+        elif not (9 <= bar_hour <= 21):
             radar["status"] = "Fuera de sesión líquida (esperando Londres/NY)"
             return radar, None
 
