@@ -1,0 +1,24 @@
+{
+  "mode": "copilot",
+  "strategy_profile": "m15_pullback_vwap",
+  "watchlist": [
+    ".USTECHCash",
+    ".US500Cash",
+    ".US30Cash",
+    "BTCUSD",
+    "ETHUSD",
+    "XAUUSD",
+    "EURUSD",
+    "USDJPY"
+  ],
+  "risk_pct": 1.0,
+  "daily_max_loss_pct": 3.0,
+  "max_consec_losses": 3,
+  "max_open_trades": 3,
+  "max_per_sector": 1,
+  "scan_interval_sec": 30,
+  "signal_expiry_min": 20,
+  "use_news_shield": true,
+  "use_ai_filter": false,
+  "gemini_api_key": ""
+}

@@ -1,0 +1,23 @@
+# Entorno virtual y cache de Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Datos locales, historial y caché pesada de velas
+data_cache/
+*.pkl
+
+# Configuración personal (puede incluir claves API privadas) y logs locales
+config.json
+signals_history.json
+broker_symbols.json
+backtest_report.json
+*.log
+
+# Archivos del sistema / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

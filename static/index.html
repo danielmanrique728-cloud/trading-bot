@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bot de Trading de Precisión — RoboForex MT5</title>
+  <style>
+    :root {
+      --bg: #0b101b;
+      --card: #121a2b;
+      --card-hover: #172136;
+      --border: #23304d;
+      --text: #e6edf7;
+      --muted: #8ea0c0;
+      --green: #10b981;
+      --green-soft: rgba(16, 185, 129, 0.14);
+      --red: #ef4444;
+      --red-soft: rgba(239, 68, 68, 0.14);
+      --amber: #f59e0b;
+      --amber-soft: rgba(245, 158, 11, 0.14);
+      --blue: #3b82f6;
+      --blue-soft: rgba(59, 130, 246, 0.15);
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+      padding: 18px;
+    }
+    .container { max-width: 1360px; margin: 0 auto; }
+
+    /* Header */
+    .topbar {
+      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
+      gap: 14px; background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px 20px; margin-bottom: 18px;
+    }
+    .brand h1 { font-size: 1.25rem; font-weight: 700; display: flex; align-items: center; gap: 10px; }
+    .brand p { color: var(--muted); font-size: 0.85rem; margin-top: 2px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px;
+      border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+    }
+    .badge.green { background: var(--green-soft); color: #34d399; border: 1px solid rgba(16,185,129,0.35); }
+    .badge.red { background: var(--red-soft); color: #f87171; border: 1px solid rgba(239,68,68,0.35); }
+    .badge.amber { background: var(--amber-soft); color: #fbbf24; border: 1px solid rgba(245,158,11,0.35); }
+    .badge.blue { background: var(--blue-soft); color: #60a5fa; border: 1px solid rgba(59,130,246,0.35); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: currentColor; display: inline-block; }
+
+    .controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+    .mode-switch {
+      display: inline-flex; background: #0c1220; border: 1px solid var(--border);
+      border-radius: 10px; padding: 3px;
+    }
+    .mode-switch button {
+      background: transparent; color: var(--muted); border: none; padding: 8px 14px;
+      border-radius: 7px; font-weight: 600; font-size: 0.84rem; cursor: pointer; transition: .15s;
+    }
+    .mode-switch button.active-copilot { background: var(--blue); color: #fff; }
+    .mode-switch button.active-auto { background: var(--green); color: #052e16; }
+
+    .btn {
+      border: 1px solid var(--border); background: #1a2640; color: var(--text);
+      padding: 9px 15px; border-radius: 9px; font-weight: 600; font-size: 0.85rem;
+      cursor: pointer; transition: .15s;
+    }
+    .btn:hover { filter: brightness(1.12); }
+    .btn:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-green { background: var(--green); color: #052e16; border-color: var(--green); }
+    .btn-amber { background: var(--amber); color: #1c1100; border-color: var(--amber); }
+    .btn-red { background: var(--red); color: #fff; border-color: var(--red); }
+    .btn-sm { padding: 5px 10px; font-size: 0.78rem; border-radius: 7px; }
+
+    /* Alert Banner */
+    .alert-banner {
+      display: none; padding: 12px 16px; border-radius: 11px; margin-bottom: 16px;
+      font-weight: 600; font-size: 0.9rem;
+    }
+    .alert-banner.show { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+    .alert-banner.error { background: var(--red-soft); border: 1px solid var(--red); color: #fca5a5; }
+    .alert-banner.warn { background: var(--amber-soft); border: 1px solid var(--amber); color: #fde68a; }
+
+    /* KPI Grid */
+    .kpi-grid {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    .kpi {
+      background: var(--card); border: 1px solid var(--border); border-radius: 13px; padding: 16px 18px;
+    }
+    .kpi .label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: 0.04em; }
+    .kpi .value { font-size: 1.65rem; font-weight: 700; margin-top: 6px; }
+    .kpi .sub { color: var(--muted); font-size: 0.8rem; margin-top: 4px; }
+    .pos { color: #34d399; }
+    .neg { color: #f87171; }
+
+    /* Copilot Signal Cards */
+    .section {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 14px; padding: 18px 20px; margin-bottom: 18px;
+    }
+    .section-header {
+      display: flex; align-items: center; justify-content: space-between;
+      flex-wrap: wrap; gap: 10px; margin-bottom: 14px;
+    }
+    .section-header h2 { font-size: 1.05rem; font-weight: 700; }
+    .section-header .hint { color: var(--muted); font-size: 0.82rem; }
+
+    .signals-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: 14px; }
+    .sig-card {
+      background: linear-gradient(145deg, #162238, #10192b);
+      border: 1px solid #355084; border-radius: 12px; padding: 16px;
+    }
+    .sig-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; }
+    .sig-title { font-size: 1.15rem; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .sig-score {
+      background: var(--green-soft); color: #34d399; border: 1px solid var(--green);
+      padding: 4px 10px; border-radius: 8px; font-weight: 700; font-size: 0.88rem;
+    }
+    .sig-summary { font-size: 0.9rem; margin-bottom: 10px; color: #dbeafe; }
+    .sig-money {
+      display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 8px; margin-bottom: 10px;
+      background: #0c1322; border-radius: 9px; padding: 10px; text-align: center;
+    }
+    .sig-money small { display: block; color: var(--muted); font-size: 0.72rem; }
+    .sig-money strong { font-size: 0.95rem; }
+    .sig-reasons { list-style: none; margin-bottom: 12px; font-size: 0.82rem; color: var(--muted); }
+    .sig-reasons li { margin-bottom: 4px; padding-left: 14px; position: relative; }
+    .sig-reasons li::before { content: "✓"; color: var(--green); position: absolute; left: 0; font-weight: 700; }
+    .sig-actions { display: flex; gap: 10px; }
+    .sig-actions button { flex: 1; }
+
+    /* Layout 2 columns */
+    .two-col { display: grid; grid-template-columns: 1.45fr 1fr; gap: 18px; }
+    @media (max-width: 980px) { .two-col { grid-template-columns: 1fr; } }
+
+    /* Tables */
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { padding: 9px 10px; text-align: left; border-bottom: 1px solid #1d2942; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .empty { color: var(--muted); text-align: center; padding: 22px; font-size: 0.88rem; }
+
+    /* Forms / Config */
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+    .field label { display: block; font-size: 0.78rem; color: var(--muted); margin-bottom: 5px; font-weight: 600; }
+    .field input, .field select {
+      width: 100%; background: #0c1220; border: 1px solid var(--border); color: var(--text);
+      padding: 8px 10px; border-radius: 8px; font-size: 0.86rem;
+    }
+    .field.full { grid-column: 1 / -1; }
+    .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; max-height: 160px; overflow-y: auto; padding: 4px; background: #0c1220; border: 1px solid var(--border); border-radius: 8px; }
+    .chip {
+      padding: 4px 9px; border-radius: 6px; font-size: 0.78rem; cursor: pointer;
+      border: 1px solid var(--border); background: #162036; color: var(--muted); user-select: none;
+    }
+    .chip.selected { background: var(--blue-soft); color: #93c5fd; border-color: var(--blue); font-weight: 600; }
+
+    /* Logs */
+    .log-list { max-height: 240px; overflow-y: auto; font-size: 0.8rem; }
+    .log-item { padding: 6px 8px; border-bottom: 1px solid #192338; display: flex; gap: 8px; }
+    .log-time { color: var(--muted); font-family: monospace; flex-shrink: 0; }
+    .log-success { color: #34d399; }
+    .log-error { color: #f87171; }
+    .log-warn { color: #fbbf24; }
+    .log-signal { color: #60a5fa; font-weight: 600; }
+
+    /* News Panel */
+    .news-grid { display: grid; grid-template-columns: 1fr 1.6fr; gap: 16px; }
+    @media (max-width: 900px) { .news-grid { grid-template-columns: 1fr; } }
+    .news-list { max-height: 270px; overflow-y: auto; }
+    .news-item {
+      padding: 8px 10px; border-bottom: 1px solid #192338; display: flex; flex-direction: column; gap: 3px;
+    }
+    .news-item a { color: #e2e8f0; text-decoration: none; font-size: 0.84rem; font-weight: 500; }
+    .news-item a:hover { color: #60a5fa; text-decoration: underline; }
+    .news-meta { display: flex; align-items: center; gap: 8px; font-size: 0.74rem; color: var(--muted); }
+    .macro-ev {
+      padding: 8px 10px; border-bottom: 1px solid #192338; display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 0.82rem;
+    }
+
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: #1e293b; border: 1px solid var(--blue);
+      color: #fff; padding: 12px 16px; border-radius: 10px; font-size: 0.86rem; font-weight: 600;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.45); display: none; z-index: 99;
+    }
+  </style>
+</head>
+<body>
+<div class="container">
+
+  <!-- TOP BAR -->
+  <div class="topbar">
+    <div class="brand">
+      <h1>
+        Bot de Precisión MT5
+        <span id="mt5-badge" class="badge red"><span class="dot"></span> Conectando...</span>
+        <span id="bot-badge" class="badge amber"><span class="dot"></span> Pausado</span>
+      </h1>
+      <p id="account-meta">RoboForex-Pro · Cuenta Demo · Estrategia Multi-Temporal H1/H4 verificada</p>
+    </div>
+
+    <div class="controls">
+      <div class="mode-switch" title="Cambia entre aprobar cada señal con 1 clic o dejar que opere solo">
+        <button id="btn-mode-copilot" onclick="setMode('copilot')">Modo Copiloto</button>
+        <button id="btn-mode-auto" onclick="setMode('auto')">Modo Automático</button>
+      </div>
+      <button id="btn-toggle-bot" class="btn btn-green" onclick="toggleBot()">Iniciar Bot</button>
+      <button id="btn-scan" class="btn" onclick="scanNow()">Escanear Ahora</button>
+      <button class="btn btn-red" onclick="emergencyClose()">Emergencia (Cerrar Todo)</button>
+    </div>
+  </div>
+
+  <!-- ALERT BANNER -->
+  <div id="alert-banner" class="alert-banner"></div>
+
+  <!-- KPI CARDS -->
+  <div class="kpi-grid">
+    <div class="kpi">
+      <div class="label">Saldo en Cuenta</div>
+      <div class="value" id="kpi-balance">$0.00</div>
+      <div class="sub" id="kpi-margin">Margen libre: $0.00</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Equidad en Vivo</div>
+      <div class="value" id="kpi-equity">$0.00</div>
+      <div class="sub" id="kpi-open-pnl">Flotante abierto: $0.00</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Resultado de Hoy</div>
+      <div class="value" id="kpi-today">$0.00</div>
+      <div class="sub" id="kpi-today-trades">0 operaciones cerradas hoy</div>
+    </div>
+    <div class="kpi">
+      <div class="label">Escudo de Seguridad Diario</div>
+      <div class="value" id="kpi-shield" style="font-size:1.15rem; margin-top:10px;">Activo</div>
+      <div class="sub" id="kpi-shield-sub">Máx pérdida/día: 3% · Máx 1 por sector</div>
+    </div>
+  </div>
+
+  <!-- COPILOT PENDING SIGNALS -->
+  <div class="section" id="signals-section">
+    <div class="section-header">
+      <h2>Señales Listas para Aprobar (Modo Copiloto)</h2>
+      <span class="hint" id="scan-hint">Último escaneo: —</span>
+    </div>
+    <div id="pending-signals-container" class="signals-grid">
+      <div class="empty">El bot está vigilando tus activos. Cuando detecte una entrada de alta precisión aparecerá aquí en español claro con riesgo y objetivo listos.</div>
+    </div>
+  </div>
+
+  <!-- OPEN POSITIONS -->
+  <div class="section">
+    <div class="section-header">
+      <h2>Operaciones Abiertas en MetaTrader 5</h2>
+      <span class="hint">Todas llevan Stop Loss (escudo) y Take Profit (objetivo) automáticos</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Ticket</th><th>Activo</th><th>Tipo</th><th>Lote</th>
+            <th>Entrada</th><th>Actual</th><th>Stop Loss</th><th>Take Profit</th>
+            <th>Ganancia ($)</th><th>Acción</th>
+          </tr>
+        </thead>
+        <tbody id="open-positions-body">
+          <tr><td colspan="10" class="empty">No hay operaciones abiertas en este momento.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- RADAR + SETTINGS -->
+  <div class="two-col">
+    <!-- RADAR -->
+    <div class="section">
+      <div class="section-header">
+        <h2>Radar de Mercado en Vivo</h2>
+        <span class="hint" id="radar-tf-hint">Actualizado directo desde RoboForex-Pro</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Activo</th><th>Sector</th><th>Precio</th><th>Tendencia</th>
+              <th>RSI</th><th>Noticias</th><th>Estado del Análisis</th>
+            </tr>
+          </thead>
+          <tbody id="radar-body">
+            <tr><td colspan="7" class="empty">Haz clic en "Escanear Ahora" o "Iniciar Bot" para cargar el análisis en vivo.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- CONFIG & LOG -->
+    <div>
+      <div class="section">
+        <div class="section-header">
+          <h2>Configuración del Bot</h2>
+          <div style="display:flex; gap:6px; flex-wrap:wrap;">
+            <button class="btn btn-sm" onclick="applyPreset('h1_precision')" title="15 activos H1/H4">Preset H1</button>
+            <button class="btn btn-sm" onclick="applyPreset('m15_fast')" title="8 activos spread mínimo M15/H1">Preset M15 Rápido</button>
+            <button class="btn btn-sm btn-green" onclick="saveConfig()">Guardar</button>
+          </div>
+        </div>
+
+        <div class="form-grid">
+          <div class="field full">
+            <label>Estrategia Verificada (Backtest Real RoboForex)</label>
+            <select id="cfg-profile"></select>
+            <small id="cfg-profile-desc" style="color:var(--muted); font-size:0.77rem; display:block; margin-top:4px;"></small>
+          </div>
+          <div class="field">
+            <label>Riesgo por operación (% del saldo)</label>
+            <input id="cfg-risk" type="number" step="0.25" min="0.25" max="3" value="1.0" />
+          </div>
+          <div class="field">
+            <label>Freno diario de pérdidas (%)</label>
+            <input id="cfg-daily-loss" type="number" step="0.5" min="1" max="10" value="3.0" />
+          </div>
+          <div class="field">
+            <label>Escudo Noticias + Calendario (Gratis)</label>
+            <select id="cfg-news">
+              <option value="true">Activado (Bloquea noticias graves · $0)</option>
+              <option value="false">Desactivado</option>
+            </select>
+          </div>
+          <div class="field">
+            <label>Filtro extra con IA (Gemini opcional)</label>
+            <select id="cfg-ai">
+              <option value="false">Desactivado (100% Matemático · $0)</option>
+              <option value="true">Activado (Lee gráficos + titulares con Gemini)</option>
+            </select>
+          </div>
+          <div class="field full" id="ai-key-wrap" style="display:none;">
+            <label>Gemini API Key (opcional, se guarda solo en tu PC)</label>
+            <input id="cfg-gemini-key" type="password" placeholder="Pega tu clave de Google AI Studio (opcional)" />
+          </div>
+          <div class="field full">
+            <label>Activos Vigilados (clic para activar / desactivar)</label>
+            <div id="watchlist-chips" class="chips"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="section">
+        <div class="section-header">
+          <h2>Registro de Actividad</h2>
+          <span class="hint">En vivo</span>
+        </div>
+        <div id="activity-log" class="log-list">
+          <div class="empty">Sin eventos aún.</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- LIVE NEWS & MACRO CALENDAR (FREE) -->
+  <div class="section">
+    <div class="section-header">
+      <h2>
+        Noticias en Vivo y Calendario Económico (Gratis)
+        <span id="macro-badge" class="badge green" style="margin-left:8px;">Escudo Macro: Despejado</span>
+      </h2>
+      <div style="display:flex; align-items:center; gap:10px;">
+        <span class="hint" id="news-hint">Fuentes: Yahoo Finance RSS · Google News RSS · Calendario Macro USD</span>
+        <button id="btn-news" class="btn btn-sm" onclick="refreshNewsNow()">Actualizar Noticias</button>
+      </div>
+    </div>
+    <div class="news-grid">
+      <div>
+        <div style="font-size:0.82rem; font-weight:700; color:var(--muted); margin-bottom:8px; text-transform:uppercase;">
+          Próximos Eventos de Alto Impacto (EE. UU.)
+        </div>
+        <div id="macro-events-list" class="news-list">
+          <div class="empty">Cargando calendario económico...</div>
+        </div>
+      </div>
+      <div>
+        <div style="font-size:0.82rem; font-weight:700; color:var(--muted); margin-bottom:8px; text-transform:uppercase;">
+          Titulares Recientes de tus Activos Vigilados
+        </div>
+        <div id="news-feed-list" class="news-list">
+          <div class="empty">Cargando titulares en vivo...</div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- TRADE HISTORY -->
+  <div class="section">
+    <div class="section-header">
+      <h2>Historial Reciente de Operaciones Cerradas (últimos 14 días)</h2>
+      <span class="hint">Leído directamente de tu cuenta MT5</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Fecha</th><th>Ticket</th><th>Activo</th><th>Tipo</th><th>Lote</th><th>Precio Cierre</th><th>Resultado ($)</th><th>Nota</th></tr>
+        </thead>
+        <tbody id="history-body">
+          <tr><td colspan="8" class="empty">Todavía no hay operaciones cerradas.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+</div>
+
+<div id="toast" class="toast"></div>
+
+<script>
+let currentState = null;
+let allSymbols = [];
+let selectedWatchlist = new Set();
+let knownSignalIds = new Set();
+let configLoaded = false;
+
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(window._toastT);
+  window._toastT = setTimeout(() => el.style.display = 'none', 3800);
+}
+
+function playBeep() {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, ctx.currentTime);
+    gain.gain.setValueAtTime(0.08, ctx.currentTime);
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start(); osc.stop(ctx.currentTime + 0.18);
+  } catch (e) {}
+}
+
+async function api(url, method = 'GET', body = null) {
+  const opts = { method, headers: { 'Content-Type': 'application/json' } };
+  if (body !== null) opts.body = JSON.stringify(body);
+  const res = await fetch(url, opts);
+  return await res.json();
+}
+
+function renderWatchlistChips() {
+  const wrap = document.getElementById('watchlist-chips');
+  if (!allSymbols.length) return;
+  wrap.innerHTML = allSymbols.map(s => {
+    const sel = selectedWatchlist.has(s.name) ? 'selected' : '';
+    const tag = s.sector === 'crypto' ? '₿' : s.sector === 'index' ? '📊' : s.sector === 'metal' ? '🥇' : '📈';
+    return `<span class="chip ${sel}" onclick="toggleSymbol('${s.name}')">${tag} ${s.name}</span>`;
+  }).join('');
+}
+
+function toggleSymbol(name) {
+  if (selectedWatchlist.has(name)) selectedWatchlist.delete(name);
+  else selectedWatchlist.add(name);
+  renderWatchlistChips();
+}
+
+document.getElementById('cfg-ai').addEventListener('change', (e) => {
+  document.getElementById('ai-key-wrap').style.display = e.target.value === 'true' ? 'block' : 'none';
+});
+
+document.getElementById('cfg-profile').addEventListener('change', (e) => {
+  if (currentState && currentState.profiles[e.target.value]) {
+    document.getElementById('cfg-profile-desc').textContent = currentState.profiles[e.target.value].description;
+  }
+});
+
+function renderState(st) {
+  currentState = st;
+  const acc = st.account || {};
+  const bot = st.bot || {};
+  const cfg = st.config || {};
+
+  // Badges
+  const mt5Badge = document.getElementById('mt5-badge');
+  if (acc.connected) {
+    mt5Badge.className = 'badge green';
+    mt5Badge.innerHTML = `<span class="dot"></span> MT5 Conectado (#${acc.login})`;
+    document.getElementById('account-meta').textContent =
+      `${acc.server} · ${acc.company} · Apalancamiento 1:${acc.leverage} · AlgoTrading: ${acc.trade_allowed ? 'Activo' : 'DESACTIVADO'}`;
+  } else {
+    mt5Badge.className = 'badge red';
+    mt5Badge.innerHTML = `<span class="dot"></span> MT5 Desconectado`;
+  }
+
+  const botBadge = document.getElementById('bot-badge');
+  const toggleBtn = document.getElementById('btn-toggle-bot');
+  if (bot.running) {
+    botBadge.className = 'badge green';
+    botBadge.innerHTML = `<span class="dot"></span> En marcha (${bot.mode === 'auto' ? 'Automático' : 'Copiloto'})`;
+    toggleBtn.textContent = 'Pausar Bot';
+    toggleBtn.className = 'btn btn-amber';
+  } else {
+    botBadge.className = 'badge amber';
+    botBadge.innerHTML = `<span class="dot"></span> Pausado`;
+    toggleBtn.textContent = 'Iniciar Bot';
+    toggleBtn.className = 'btn btn-green';
+  }
+
+  // Mode buttons
+  document.getElementById('btn-mode-copilot').className = bot.mode === 'copilot' ? 'active-copilot' : '';
+  document.getElementById('btn-mode-auto').className = bot.mode === 'auto' ? 'active-auto' : '';
+
+  // Banner
+  const banner = document.getElementById('alert-banner');
+  const macro = (st.news && st.news.macro) ? st.news.macro : {};
+  if (bot.kill_switch_triggered) {
+    banner.className = 'alert-banner show error';
+    banner.textContent = `🛑 FRENO DE EMERGENCIA ACTIVADO: ${bot.kill_switch_reason} El bot se detuvo para proteger tu cuenta.`;
+  } else if (macro.active && macro.blocking_event) {
+    banner.className = 'alert-banner show warn';
+    banner.textContent = `📰 ESCUDO DE NOTICIAS MACRO ACTIVO: "${macro.blocking_event.title}" (USD Alto Impacto). Nuevas entradas pausadas ±${macro.blackout_minutes} min para evitar latigazos.`;
+  } else if (acc.connected && !acc.trade_allowed) {
+    banner.className = 'alert-banner show warn';
+    banner.textContent = `⚠️ El botón "Algo Trading" en tu MetaTrader 5 está desactivado. Haz clic en "Algo Trading" (verde) en MT5 para permitir órdenes.`;
+  } else {
+    banner.className = 'alert-banner';
+  }
+
+  // KPIs
+  document.getElementById('kpi-balance').textContent = `$${(acc.balance || 0).toFixed(2)}`;
+  document.getElementById('kpi-margin').textContent = `Margen libre: $${(acc.margin_free || 0).toFixed(2)}`;
+  document.getElementById('kpi-equity').textContent = `$${(acc.equity || 0).toFixed(2)}`;
+  const openPnl = acc.profit_open || 0;
+  document.getElementById('kpi-open-pnl').innerHTML =
+    `Flotante abierto: <strong class="${openPnl >= 0 ? 'pos' : 'neg'}">${openPnl >= 0 ? '+' : ''}$${openPnl.toFixed(2)}</strong>`;
+
+  const today = acc.today_total_pnl || 0;
+  const kpiToday = document.getElementById('kpi-today');
+  kpiToday.textContent = `${today >= 0 ? '+' : ''}$${today.toFixed(2)}`;
+  kpiToday.className = `value ${today >= 0 ? 'pos' : 'neg'}`;
+  document.getElementById('kpi-today-trades').textContent =
+    `${acc.today_closed_trades || 0} cerradas hoy · Racha negativa: ${acc.today_consec_losses || 0}/${cfg.max_consec_losses || 3}`;
+
+  const shield = document.getElementById('kpi-shield');
+  if (bot.kill_switch_triggered) {
+    shield.textContent = 'DETENIDO';
+    shield.className = 'value neg';
+  } else {
+    shield.textContent = 'Protegiendo';
+    shield.className = 'value pos';
+  }
+  document.getElementById('kpi-shield-sub').textContent =
+    `Riesgo ${cfg.risk_pct}%/trade · Freno diario -${cfg.daily_max_loss_pct}% · Máx ${cfg.max_per_sector}/sector`;
+
+  document.getElementById('scan-hint').textContent = `Último escaneo: ${bot.last_scan_at || '—'}`;
+
+  // Pending Signals
+  const sigWrap = document.getElementById('pending-signals-container');
+  const pending = st.pending_signals || [];
+  if (pending.length === 0) {
+    sigWrap.innerHTML = `<div class="empty">Sin señales pendientes ahora. ${bot.mode === 'auto' ? 'En Modo Automático el bot ejecuta directamente las señales válidas.' : 'Cuando haya una oportunidad de alta precisión aparecerá aquí lista para aprobar con 1 clic.'}</div>`;
+  } else {
+    let hasNew = false;
+    pending.forEach(s => { if (!knownSignalIds.has(s.id)) { knownSignalIds.add(s.id); hasNew = true; } });
+    if (hasNew) playBeep();
+
+    sigWrap.innerHTML = pending.map(s => {
+      const dirBadge = s.direction === 'BUY'
+        ? `<span class="badge green">COMPRA</span>`
+        : `<span class="badge red">VENTA</span>`;
+      const reasonsHtml = (s.reasons_es || []).map(r => `<li>${r}</li>`).join('');
+      const aiHtml = s.ai_reason ? `<div style="font-size:0.79rem;color:#93c5fd;margin-bottom:10px;">🤖 Filtro IA (${s.ai_verdict}): ${s.ai_reason}</div>` : '';
+      return `
+        <div class="sig-card">
+          <div class="sig-top">
+            <div class="sig-title">${s.symbol} ${dirBadge}</div>
+            <div class="sig-score">Confianza ${s.score}/10</div>
+          </div>
+          <div class="sig-summary">${s.summary_es}</div>
+          <div class="sig-money">
+            <div><small>Riesgo Máximo</small><strong class="neg">-$${s.estimated_risk_usd.toFixed(2)}</strong></div>
+            <div><small>Ganancia Objetivo</small><strong class="pos">+$${s.estimated_reward_usd.toFixed(2)}</strong></div>
+            <div><small>Lote / Ratio</small><strong>${s.lot_size} · 1:${s.rr_ratio}</strong></div>
+          </div>
+          <ul class="sig-reasons">${reasonsHtml}</ul>
+          ${aiHtml}
+          <div style="font-size:0.76rem;color:var(--muted);margin-bottom:12px;">
+            Entrada: <b>${s.entry_price}</b> · Stop Loss: <b>${s.stop_loss}</b> · Take Profit: <b>${s.take_profit}</b>
+          </div>
+          <div class="sig-actions">
+            <button class="btn btn-green" onclick="approveSignal('${s.id}')">Aprobar y Operar</button>
+            <button class="btn" onclick="rejectSignal('${s.id}')">Rechazar</button>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  // Open Positions
+  const posBody = document.getElementById('open-positions-body');
+  const openPos = st.open_positions || [];
+  if (!openPos.length) {
+    posBody.innerHTML = `<tr><td colspan="10" class="empty">No hay operaciones abiertas en este momento.</td></tr>`;
+  } else {
+    posBody.innerHTML = openPos.map(p => `
+      <tr>
+        <td>#${p.ticket}</td>
+        <td><b>${p.symbol}</b></td>
+        <td><span class="badge ${p.direction === 'BUY' ? 'green' : 'red'}">${p.direction === 'BUY' ? 'COMPRA' : 'VENTA'}</span></td>
+        <td>${p.volume}</td>
+        <td>${p.price_open}</td>
+        <td>${p.price_current}</td>
+        <td>${p.sl || '—'}</td>
+        <td>${p.tp || '—'}</td>
+        <td class="${p.profit >= 0 ? 'pos' : 'neg'}"><b>${p.profit >= 0 ? '+' : ''}$${p.profit.toFixed(2)}</b></td>
+        <td><button class="btn btn-sm btn-red" onclick="closePosition(${p.ticket})">Cerrar</button></td>
+      </tr>
+    `).join('');
+  }
+
+  // Radar
+  const radarBody = document.getElementById('radar-body');
+  const radar = st.radar || [];
+  if (radar.length && radar[0].tf_pair) {
+    document.getElementById('radar-tf-hint').textContent = `Marco activo: ${radar[0].tf_pair} · Directo de RoboForex-Pro`;
+  }
+  if (!radar.length) {
+    radarBody.innerHTML = `<tr><td colspan="7" class="empty">Haz clic en "Escanear Ahora" o "Iniciar Bot" para ver el análisis en vivo.</td></tr>`;
+  } else {
+    radarBody.innerHTML = radar.map(r => {
+      const trClass = (r.trend_h4 || '').includes('Alcista') ? 'green'
+        : (r.trend_h4 || '').includes('Bajista') ? 'red' : 'amber';
+      const ns = r.news_sentiment || '—';
+      const nsClass = ns === 'Positivo' ? 'green' : ns === 'Alerta Negativa' ? 'red' : ns === 'Cautela' ? 'amber' : 'blue';
+      const secLabel = r.sector === 'crypto' ? 'Cripto' : r.sector === 'index' ? 'Índice' : r.sector === 'stock' ? 'Acción' : r.sector === 'forex' ? 'Forex' : r.sector === 'metal' ? 'Oro' : r.sector;
+      return `
+        <tr>
+          <td><b>${r.symbol}</b></td>
+          <td>${secLabel}</td>
+          <td>${r.price ?? '—'}</td>
+          <td><span class="badge ${trClass}">${r.trend_h4 || '—'}</span></td>
+          <td>${r.rsi_h1 ?? '—'}</td>
+          <td><span class="badge ${nsClass}">${ns}</span></td>
+          <td style="font-size:0.8rem;color:${(r.status||'').includes('SEÑAL') ? '#34d399' : 'var(--muted)'}">${r.status}</td>
+        </tr>
+      `;
+    }).join('');
+  }
+
+  // News & Macro Calendar
+  const newsData = st.news || {};
+  const macroBadge = document.getElementById('macro-badge');
+  if (macro.active && macro.blocking_event) {
+    macroBadge.className = 'badge red';
+    macroBadge.textContent = `Escudo Macro: BLOQUEANDO (${macro.blocking_event.title})`;
+  } else {
+    macroBadge.className = 'badge green';
+    macroBadge.textContent = `Escudo Macro: Despejado`;
+  }
+
+  const macroEl = document.getElementById('macro-events-list');
+  const upcoming = macro.upcoming_high_impact || [];
+  if (!upcoming.length) {
+    macroEl.innerHTML = `<div class="empty">Sin eventos de alto impacto USD pendientes esta semana (o haz clic en "Actualizar Noticias").</div>`;
+  } else {
+    macroEl.innerHTML = upcoming.map(ev => `
+      <div class="macro-ev">
+        <div>
+          <div style="font-weight:600;">${ev.title}</div>
+          <div style="font-size:0.74rem;color:var(--muted);">Pronóstico: ${ev.forecast} · Previo: ${ev.previous}</div>
+        </div>
+        <span class="badge ${Math.abs(ev.minutes_until) <= 30 ? 'red' : 'amber'}">${ev.time_local}</span>
+      </div>
+    `).join('');
+  }
+
+  const feedEl = document.getElementById('news-feed-list');
+  const feed = newsData.headlines_feed || [];
+  if (!feed.length) {
+    feedEl.innerHTML = `<div class="empty">Haz clic en "Actualizar Noticias" o "Escanear Ahora" para cargar titulares en vivo.</div>`;
+  } else {
+    feedEl.innerHTML = feed.map(n => {
+      const sCls = n.sentiment === 'Positivo' ? 'green' : n.sentiment === 'Alerta Negativa' ? 'red' : n.sentiment === 'Cautela' ? 'amber' : 'blue';
+      return `
+        <div class="news-item">
+          <a href="${n.link}" target="_blank" rel="noopener noreferrer">${n.title}</a>
+          <div class="news-meta">
+            <span class="badge ${sCls}" style="padding:1px 7px;font-size:0.7rem;">${n.symbol} · ${n.sentiment}</span>
+            <span>${n.source}</span>
+            <span>${n.published}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
+  // Activity Log
+  const logEl = document.getElementById('activity-log');
+  const logs = st.activity_log || [];
+  logEl.innerHTML = logs.length
+    ? logs.map(l => `<div class="log-item"><span class="log-time">${l.time}</span><span class="log-${l.level}">${l.message}</span></div>`).join('')
+    : `<div class="empty">Sin eventos aún.</div>`;
+
+  // History
+  const histBody = document.getElementById('history-body');
+  const hist = st.trade_history || [];
+  if (!hist.length) {
+    histBody.innerHTML = `<tr><td colspan="8" class="empty">Todavía no hay operaciones cerradas en los últimos 14 días.</td></tr>`;
+  } else {
+    histBody.innerHTML = hist.map(h => `
+      <tr>
+        <td>${h.time}</td>
+        <td>#${h.ticket}</td>
+        <td><b>${h.symbol}</b></td>
+        <td>${h.direction}</td>
+        <td>${h.volume}</td>
+        <td>${h.price}</td>
+        <td class="${h.profit >= 0 ? 'pos' : 'neg'}"><b>${h.profit >= 0 ? '+' : ''}$${h.profit.toFixed(2)}</b></td>
+        <td style="color:var(--muted)">${h.comment || '—'}</td>
+      </tr>
+    `).join('');
+  }
+
+  // Load config once into inputs
+  if (!configLoaded && st.profiles) {
+    configLoaded = true;
+    const sel = document.getElementById('cfg-profile');
+    sel.innerHTML = Object.entries(st.profiles).map(([k, v]) => `<option value="${k}">${v.label}</option>`).join('');
+    sel.value = cfg.strategy_profile || 'squeeze_brk20';
+    document.getElementById('cfg-profile-desc').textContent = (st.profiles[sel.value] || {}).description || '';
+    document.getElementById('cfg-risk').value = cfg.risk_pct;
+    document.getElementById('cfg-daily-loss').value = cfg.daily_max_loss_pct;
+    document.getElementById('cfg-news').value = String(cfg.use_news_shield !== false);
+    document.getElementById('cfg-ai').value = String(Boolean(cfg.use_ai_filter));
+    document.getElementById('ai-key-wrap').style.display = cfg.use_ai_filter ? 'block' : 'none';
+    selectedWatchlist = new Set(cfg.watchlist || []);
+    renderWatchlistChips();
+  }
+}
+
+async function refresh() {
+  try {
+    const st = await api('/api/state');
+    renderState(st);
+  } catch (e) {}
+}
+
+async function toggleBot() {
+  if (!currentState) return;
+  const endpoint = currentState.bot.running ? '/api/bot/stop' : '/api/bot/start';
+  await api(endpoint, 'POST');
+  showToast(currentState.bot.running ? 'Bot pausado.' : 'Bot iniciado y vigilando el mercado.');
+  refresh();
+}
+
+async function setMode(mode) {
+  await api('/api/bot/mode', 'POST', { mode });
+  showToast(mode === 'auto' ? 'Cambiado a Modo AUTOMÁTICO.' : 'Cambiado a Modo COPILOTO (con tu aprobación).');
+  refresh();
+}
+
+async function scanNow() {
+  const btn = document.getElementById('btn-scan');
+  btn.disabled = true; btn.textContent = 'Escaneando...';
+  try {
+    const res = await api('/api/bot/scan-now', 'POST');
+    showToast(res.ok ? `Escaneo completo: ${res.scanned} activos analizados.` : `Error: ${res.error}`);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Escanear Ahora';
+    refresh();
+  }
+}
+
+async function saveConfig() {
+  const payload = {
+    strategy_profile: document.getElementById('cfg-profile').value,
+    risk_pct: parseFloat(document.getElementById('cfg-risk').value),
+    daily_max_loss_pct: parseFloat(document.getElementById('cfg-daily-loss').value),
+    use_news_shield: document.getElementById('cfg-news').value === 'true',
+    use_ai_filter: document.getElementById('cfg-ai').value === 'true',
+    gemini_api_key: document.getElementById('cfg-gemini-key').value,
+    watchlist: Array.from(selectedWatchlist),
+  };
+  await api('/api/config', 'POST', payload);
+  showToast('Configuración guardada correctamente.');
+  refresh();
+}
+
+async function applyPreset(preset) {
+  const res = await api('/api/config/preset', 'POST', { preset });
+  configLoaded = false;
+  showToast(preset === 'm15_fast' ? 'Preset M15 Rápido aplicado (8 activos de spread mínimo).' : 'Preset H1 Precisión aplicado (15 activos).');
+  await refresh();
+  await scanNow();
+}
+
+async function refreshNewsNow() {
+  const btn = document.getElementById('btn-news');
+  btn.disabled = true; btn.textContent = 'Actualizando...';
+  try {
+    await api('/api/news/refresh', 'POST');
+    showToast('Noticias en vivo y calendario económico actualizados.');
+  } finally {
+    btn.disabled = false; btn.textContent = 'Actualizar Noticias';
+    refresh();
+  }
+}
+
+async function approveSignal(id) {
+  const res = await api(`/api/signals/${id}/approve`, 'POST');
+  showToast(res.ok ? `✅ ${res.message}` : `❌ ${res.error || res.message}`);
+  refresh();
+}
+
+async function rejectSignal(id) {
+  await api(`/api/signals/${id}/reject`, 'POST');
+  showToast('Señal rechazada.');
+  refresh();
+}
+
+async function closePosition(ticket) {
+  if (!confirm(`¿Seguro que deseas cerrar la posición #${ticket} ahora mismo?`)) return;
+  const res = await api(`/api/positions/${ticket}/close`, 'POST');
+  showToast(res.message || 'Listo.');
+  refresh();
+}
+
+async function emergencyClose() {
+  if (!confirm('🛑 EMERGENCIA: Esto pausará el bot y cerrará TODAS las posiciones abiertas en MT5. ¿Continuar?')) return;
+  const res = await api('/api/emergency-close-all', 'POST');
+  showToast(`Emergencia ejecutada: ${(res.result?.closed || []).length} posiciones cerradas.`);
+  refresh();
+}
+
+async function boot() {
+  const symRes = await api('/api/symbols');
+  allSymbols = symRes.symbols || [];
+  await refresh();
+  renderWatchlistChips();
+  setInterval(refresh, 4000);
+}
+
+boot();
+</script>
+</body>
+</html>
