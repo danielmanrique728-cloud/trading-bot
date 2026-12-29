@@ -22,6 +22,9 @@ STATUS_FILE = REPO_DIR / "git_sync_status.json"
 POLL_SECONDS = 60
 
 
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
 def git_cmd(*args: str) -> subprocess.CompletedProcess:
     exe = str(GIT_EXE) if GIT_EXE.exists() else "git"
     return subprocess.run(
@@ -30,6 +33,7 @@ def git_cmd(*args: str) -> subprocess.CompletedProcess:
         capture_output=True,
         text=True,
         timeout=30,
+        creationflags=CREATE_NO_WINDOW,
     )
 
 
@@ -107,6 +111,7 @@ def sync_once() -> None:
             capture_output=True,
             text=True,
             timeout=180,
+            creationflags=CREATE_NO_WINDOW,
         )
         if pip_res.returncode == 0:
             log("OK: Dependencias actualizadas correctamente.")
