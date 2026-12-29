@@ -25,9 +25,13 @@ runner = TradingBotRunner(bridge)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     bridge.ensure_connected()
-    runner.log_event("info", "Panel de control listo. Haz clic en 'Escanear Ahora' o 'Iniciar Bot'.")
+    if runner.config.get("auto_resume"):
+        runner.log_event("info", "Servidor reiniciado/actualizado — reanudando el bot automáticamente.")
+        runner.start()
+    else:
+        runner.log_event("info", "Panel de control listo. Haz clic en 'Escanear Ahora' o 'Iniciar Bot'.")
     yield
-    runner.stop("Servidor detenido.")
+    runner.stop("Servidor reiniciando/detenido.", clear_auto_resume=False)
     bridge.shutdown()
 
 

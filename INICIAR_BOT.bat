@@ -16,5 +16,5 @@ echo   Asegurate de tener MetaTrader 5 abierto con Algo Trading en VERDE.
 echo   Panel web: http://127.0.0.1:8000
 echo ============================================================
 start "" "http://127.0.0.1:8000"
-".venv\Scripts\python.exe" -m uvicorn app:app --host 127.0.0.1 --port 8000
+".venv\Scripts\python.exe" -m uvicorn app:app --host 127.0.0.1 --port 8000 --reload --reload-include "*.py"
 pause

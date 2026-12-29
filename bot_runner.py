@@ -45,6 +45,7 @@ DEFAULT_CONFIG = {
     "use_news_shield": True,
     "use_ai_filter": False,
     "gemini_api_key": "",
+    "auto_resume": False,
 }
 
 
@@ -139,12 +140,18 @@ class TradingBotRunner:
         self.kill_switch_triggered = False
         self.kill_switch_reason = ""
         self.running = True
+        if not self.config.get("auto_resume"):
+            self.config["auto_resume"] = True
+            self.save_config()
         self.log_event("success", f"Bot iniciado en modo {'AUTOMÁTICO' if self.config['mode'] == 'auto' else 'COPILOTO'}.")
         if self._task is None or self._task.done():
             self._task = asyncio.create_task(self._loop())
 
-    def stop(self, reason: str = "Pausado por el usuario.") -> None:
+    def stop(self, reason: str = "Pausado por el usuario.", clear_auto_resume: bool = True) -> None:
         self.running = False
+        if clear_auto_resume and self.config.get("auto_resume"):
+            self.config["auto_resume"] = False
+            self.save_config()
         self.log_event("warn", f"Bot detenido: {reason}")
 
     async def _loop(self) -> None:
